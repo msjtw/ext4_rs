@@ -182,6 +182,16 @@ impl Ext4 {
         child: &Ext4InodeRef,
         name: &str,
     ) -> Result<usize> {
+        let entry_type = match child.inode.file_type() {
+            InodeFileType::S_IFREG => DirEntryType::EXT4_DE_REG_FILE,
+            InodeFileType::S_IFDIR => DirEntryType::EXT4_DE_DIR,
+            InodeFileType::S_IFLNK => DirEntryType::EXT4_DE_SYMLINK,
+            InodeFileType::S_IFCHR => DirEntryType::EXT4_DE_CHRDEV,
+            InodeFileType::S_IFBLK => DirEntryType::EXT4_DE_BLKDEV,
+            InodeFileType::S_IFIFO => DirEntryType::EXT4_DE_FIFO,
+            InodeFileType::S_IFSOCK => DirEntryType::EXT4_DE_SOCK,
+            _ => DirEntryType::EXT4_DE_UNKNOWN,
+        };
         // calculate total blocks
         let inode_size: u64 = parent.inode.size();
         let block_size = self.super_block.block_size();
@@ -196,7 +206,7 @@ impl Ext4 {
             // load physical block
             let mut ext4block = Block::load(&self.block_device, pblock as usize * BLOCK_SIZE);
 
-            let result = self.try_insert_to_existing_block(&mut ext4block, name, child.inode_num);
+            let result = self.try_insert_to_existing_block(&mut ext4block, name, child.inode_num, &entry_type);
 
             if result.is_ok() {
                 // set checksum
@@ -218,8 +228,7 @@ impl Ext4 {
 
         // write new entry to the new block
         // must succeed, as we just allocated the block
-        let de_type = DirEntryType::EXT4_DE_DIR;
-        self.insert_to_new_block(&mut new_ext4block, child.inode_num, name, de_type);
+        self.insert_to_new_block(&mut new_ext4block, child.inode_num, name, entry_type);
 
         // set checksum
         self.dir_set_csum(&mut new_ext4block, parent.inode.generation());
@@ -242,6 +251,7 @@ impl Ext4 {
         block: &mut Block,
         name: &str,
         child_inode: u32,
+        entry_type: &DirEntryType,
     ) -> Result<usize> {
         // required length aligned to 4 bytes
         let required_len = {
@@ -281,7 +291,7 @@ impl Ext4 {
                 // Update existing entry length and copy both entries back to block data
                 de.entry_len = sz as u16;
 
-                let de_type = DirEntryType::EXT4_DE_DIR;
+                let de_type = DirEntryType::from_bits_retain(entry_type.bits());
                 new_entry.write_entry(free_space as u16, child_inode, name, de_type);
 
                 // update parent_de and new_de to blk_data
