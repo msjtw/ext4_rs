@@ -5,6 +5,10 @@ use crate::utils::*;
 use crate::ext4_defs::*;
 
 impl Ext4 {
+    pub(crate) fn current_superblock(&self) -> Ext4Superblock {
+        Block::load(&self.block_device, SUPERBLOCK_OFFSET).read_as()
+    }
+
     /// 获取system zone缓存
     pub fn get_system_zone(&self) -> Vec<SystemZone> {
         let mut zones = Vec::new();

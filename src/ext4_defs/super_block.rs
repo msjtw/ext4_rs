@@ -195,6 +195,10 @@ impl Ext4Superblock {
         }
     }
 
+    pub fn increase_free_inodes_count(&mut self) {
+        self.free_inodes_count += 1;
+    }
+
     pub fn decrease_free_inodes_count(&mut self) {
         self.free_inodes_count -= 1;
     }

@@ -5,16 +5,10 @@ use crate::utils::bitmap::*;
 
 impl Ext4 {
     pub fn ialloc_alloc_inode(&self, is_dir: bool) -> Result<u32> {
-        let mut bgid = 0;
         let bg_count = self.super_block.block_group_count();
-        let mut super_block = self.super_block;
+        let mut super_block = self.current_superblock();
 
-        while bgid <= bg_count {
-            if bgid == bg_count {
-                bgid = 0;
-                continue;
-            }
-
+        for bgid in 0..bg_count {
             let mut bg = Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize);
 
             let mut free_inodes = bg.get_free_inodes_count();
@@ -32,7 +26,9 @@ impl Ext4 {
 
                 let mut idx_in_bg = 0;
 
-                ext4_bmap_bit_find_clr(bitmap_data, 0, inodes_in_bg, &mut idx_in_bg);
+                if !ext4_bmap_bit_find_clr(bitmap_data, 0, inodes_in_bg, &mut idx_in_bg) {
+                    return_errno_with_message!(Errno::EIO, "Inode bitmap disagrees with group count");
+                }
                 ext4_bmap_bit_set(bitmap_data, idx_in_bg);
 
                 // update bitmap in disk
@@ -72,7 +68,7 @@ impl Ext4 {
                 return Ok(inode_num);
             }
 
-            bgid += 1;
+
         }
 
         return_errno_with_message!(Errno::ENOSPC, "alloc inode fail");
@@ -82,7 +78,7 @@ impl Ext4 {
         // Compute index of block group
         let bgid = self.get_bgid_of_inode(index);
 
-        let mut super_block = self.super_block;
+        let mut super_block = self.current_superblock();
         let mut bg = Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize);
 
         // Load inode bitmap block
@@ -113,7 +109,7 @@ impl Ext4 {
 
         bg.sync_to_disk_with_csum(&self.block_device, bgid as usize, &super_block);
 
-        super_block.decrease_free_inodes_count();
+        super_block.increase_free_inodes_count();
         super_block.sync_to_disk_with_csum(&self.block_device);
     }
 }

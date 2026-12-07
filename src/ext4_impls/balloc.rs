@@ -413,7 +413,7 @@ impl Ext4 {
         block_group: &mut Ext4BlockGroup,
         bgid: usize,
     ) -> Result<()> {
-        let mut super_block = self.super_block;
+        let mut super_block = self.current_superblock();
         let block_size = BLOCK_SIZE as u64;
 
         // Update superblock free blocks count
@@ -443,16 +443,12 @@ impl Ext4 {
         let mut count = count as usize;
         let mut start = start;
 
-        let mut super_block = self.super_block;
+        let mut super_block = self.current_superblock();
 
         let blocks_per_group = super_block.blocks_per_group();
 
-        let bgid = start / blocks_per_group as u64;
-
-        let mut bg_first = start / blocks_per_group as u64;
-        let mut bg_last = (start + count as u64 - 1) / blocks_per_group as u64;
-
-        while bg_first <= bg_last {
+        while count > 0 {
+            let bgid = start / blocks_per_group as u64;
             let idx_in_bg = start % blocks_per_group as u64;
 
             let mut bg = Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize);
@@ -463,12 +459,7 @@ impl Ext4 {
                 .read_offset(block_bitmap_block as usize * BLOCK_SIZE);
             let mut data: &mut Vec<u8> = &mut raw_data;
 
-            let mut free_cnt = BLOCK_SIZE * 8 - idx_in_bg as usize;
-
-            if count > free_cnt {
-            } else {
-                free_cnt = count;
-            }
+            let free_cnt = count.min(blocks_per_group as usize - idx_in_bg as usize);
 
             ext4_bmap_bits_free(
                 data,
@@ -503,7 +494,7 @@ impl Ext4 {
             bg.set_free_blocks_count(fb_cnt as u32);
             bg.sync_to_disk_with_csum(&self.block_device, bgid as usize, &super_block);
 
-            bg_first += 1;
+
         }
     }
 
@@ -712,7 +703,7 @@ impl Ext4 {
                 block_group.sync_to_disk_with_csum(&self.block_device, bgid as usize, super_block);
 
                 // Update superblock free blocks count
-                let mut sb_copy = *super_block;
+                let mut sb_copy = self.current_superblock();
                 let sb_free_blocks = sb_copy.free_blocks_count();
                 sb_copy.set_free_blocks_count(sb_free_blocks - found_blocks as u64);
                 sb_copy.sync_to_disk_with_csum(&self.block_device);
