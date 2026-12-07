@@ -5,12 +5,12 @@ use crate::utils::*;
 use crate::ext4_defs::*;
 
 impl Ext4 {
-    pub(crate) fn current_superblock(&self) -> Ext4Superblock {
-        Block::load(&self.block_device, SUPERBLOCK_OFFSET).read_as()
+    pub(crate) fn current_superblock(&self) -> Result<Ext4Superblock> {
+        Ok(Block::load(&self.block_device, SUPERBLOCK_OFFSET)?.read_as())
     }
 
     /// 获取system zone缓存
-    pub fn get_system_zone(&self) -> Vec<SystemZone> {
+    pub fn get_system_zone(&self) -> Result<Vec<SystemZone>> {
         let mut zones = Vec::new();
         let group_count = self.super_block.block_group_count();
         let inodes_per_group = self.super_block.inodes_per_group();
@@ -29,7 +29,7 @@ impl Ext4 {
             }
             // block group描述符
             let block_group =
-                Ext4BlockGroup::load_new(&self.block_device, &self.super_block, bgid as usize);
+                Ext4BlockGroup::load_new(&self.block_device, &self.super_block, bgid as usize)?;
             // block bitmap
             let blk_bmp = block_group.get_block_bitmap_block(&self.super_block);
             zones.push(SystemZone {
@@ -54,12 +54,12 @@ impl Ext4 {
                 end_blk: ino_tbl + itb_per_group - 1,
             });
         }
-        zones
+        Ok(zones)
     }
     /// Opens and loads an Ext4 from the `block_device`.
-    pub fn open(block_device: Arc<dyn BlockDevice>) -> Self {
+    pub fn open(block_device: Arc<dyn BlockDevice>) -> Result<Self> {
         // Load the superblock
-        let block = Block::load(&block_device, SUPERBLOCK_OFFSET);
+        let block = Block::load(&block_device, SUPERBLOCK_OFFSET)?;
         let super_block: Ext4Superblock = block.read_as();
 
         // drop(block);
@@ -69,12 +69,12 @@ impl Ext4 {
             super_block,
             system_zone_cache: None,
         };
-        let zones = ext4_tmp.get_system_zone();
+        let zones = ext4_tmp.get_system_zone()?;
 
-        Ext4 {
+        Ok(Ext4 {
             system_zone_cache: Some(zones),
             ..ext4_tmp
-        }
+        })
     }
 
     // with dir result search path offset
@@ -115,7 +115,7 @@ impl Ext4 {
             // log::trace!("find in parent {:x?} r {:?} name {:?}", parent, r, current_path);
             if let Err(e) = r {
                 if e.error() != Errno::ENOENT || !create {
-                    return_errno_with_message!(Errno::ENOENT, "No such file or directory");
+                    return Err(e);
                 }
 
                 let mut inode_mode = 0;
@@ -177,7 +177,7 @@ impl Ext4 {
 
         let is_dir = child.inode.is_dir();
 
-        self.ialloc_free_inode(child.inode_num, is_dir);
+        self.ialloc_free_inode(child.inode_num, is_dir)?;
 
         Ok(EOK)
     }

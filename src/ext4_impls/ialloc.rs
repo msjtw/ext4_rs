@@ -6,10 +6,10 @@ use crate::utils::bitmap::*;
 impl Ext4 {
     pub fn ialloc_alloc_inode(&self, is_dir: bool) -> Result<u32> {
         let bg_count = self.super_block.block_group_count();
-        let mut super_block = self.current_superblock();
+        let mut super_block = self.current_superblock()?;
 
         for bgid in 0..bg_count {
-            let mut bg = Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize);
+            let mut bg = Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize)?;
 
             let mut free_inodes = bg.get_free_inodes_count();
 
@@ -18,7 +18,7 @@ impl Ext4 {
 
                 let mut raw_data = self
                     .block_device
-                    .read_offset(inode_bitmap_block as usize * BLOCK_SIZE);
+                    .read_block_checked(inode_bitmap_block as usize * BLOCK_SIZE)?;
 
                 let inodes_in_bg = super_block.get_inodes_in_group_cnt(bgid);
 
@@ -27,13 +27,16 @@ impl Ext4 {
                 let mut idx_in_bg = 0;
 
                 if !ext4_bmap_bit_find_clr(bitmap_data, 0, inodes_in_bg, &mut idx_in_bg) {
-                    return_errno_with_message!(Errno::EIO, "Inode bitmap disagrees with group count");
+                    return_errno_with_message!(
+                        Errno::EIO,
+                        "Inode bitmap disagrees with group count"
+                    );
                 }
                 ext4_bmap_bit_set(bitmap_data, idx_in_bg);
 
                 // update bitmap in disk
                 self.block_device
-                    .write_offset(inode_bitmap_block as usize * BLOCK_SIZE, bitmap_data);
+                    .write_offset(inode_bitmap_block as usize * BLOCK_SIZE, bitmap_data)?;
 
                 bg.set_block_group_ialloc_bitmap_csum(&super_block, bitmap_data);
 
@@ -55,11 +58,11 @@ impl Ext4 {
                     bg.set_itable_unused(&super_block, unused);
                 }
 
-                bg.sync_to_disk_with_csum(&self.block_device, bgid as usize, &super_block);
+                bg.sync_to_disk_with_csum(&self.block_device, bgid as usize, &super_block)?;
 
                 /* Update superblock */
                 super_block.decrease_free_inodes_count();
-                super_block.sync_to_disk_with_csum(&self.block_device);
+                super_block.sync_to_disk_with_csum(&self.block_device)?;
 
                 /* Compute the absolute i-nodex number */
                 let inodes_per_group = super_block.inodes_per_group();
@@ -67,25 +70,23 @@ impl Ext4 {
 
                 return Ok(inode_num);
             }
-
-
         }
 
         return_errno_with_message!(Errno::ENOSPC, "alloc inode fail");
     }
 
-    pub fn ialloc_free_inode(&self, index: u32, is_dir: bool) {
+    pub fn ialloc_free_inode(&self, index: u32, is_dir: bool) -> Result<()> {
         // Compute index of block group
         let bgid = self.get_bgid_of_inode(index);
 
-        let mut super_block = self.current_superblock();
-        let mut bg = Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize);
+        let mut super_block = self.current_superblock()?;
+        let mut bg = Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize)?;
 
         // Load inode bitmap block
         let inode_bitmap_block = bg.get_inode_bitmap_block(&self.super_block);
         let mut bitmap_data = self
             .block_device
-            .read_offset(inode_bitmap_block as usize * BLOCK_SIZE);
+            .read_block_checked(inode_bitmap_block as usize * BLOCK_SIZE)?;
 
         // Find index within group and clear bit
         let index_in_group = self.inode_to_bgidx(index);
@@ -94,7 +95,7 @@ impl Ext4 {
         // Set new checksum after modification
         // update bitmap in disk
         self.block_device
-            .write_offset(inode_bitmap_block as usize * BLOCK_SIZE, &bitmap_data);
+            .write_offset(inode_bitmap_block as usize * BLOCK_SIZE, &bitmap_data)?;
         bg.set_block_group_ialloc_bitmap_csum(&super_block, &bitmap_data);
 
         // Update free inodes count in block group
@@ -107,9 +108,10 @@ impl Ext4 {
             bg.set_used_dirs_count(&self.super_block, used_dirs);
         }
 
-        bg.sync_to_disk_with_csum(&self.block_device, bgid as usize, &super_block);
+        bg.sync_to_disk_with_csum(&self.block_device, bgid as usize, &super_block)?;
 
         super_block.increase_free_inodes_count();
-        super_block.sync_to_disk_with_csum(&self.block_device);
+        super_block.sync_to_disk_with_csum(&self.block_device)?;
+        Ok(())
     }
 }

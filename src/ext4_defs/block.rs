@@ -1,8 +1,18 @@
 use crate::prelude::*;
 
 pub trait BlockDevice: Send + Sync + Any {
-    fn read_offset(&self, offset: usize) -> Vec<u8>;
-    fn write_offset(&self, offset: usize, data: &[u8]);
+    fn read_offset(&self, offset: usize) -> Result<Vec<u8>>;
+    fn write_offset(&self, offset: usize, data: &[u8]) -> Result<()>;
+}
+
+impl dyn BlockDevice {
+    pub(crate) fn read_block_checked(&self, offset: usize) -> Result<Vec<u8>> {
+        let bytes = self.read_offset(offset)?;
+        if bytes.len() != crate::BLOCK_SIZE {
+            return Err(Errno::EIO.into());
+        }
+        Ok(bytes)
+    }
 }
 
 pub struct Block {
@@ -12,12 +22,12 @@ pub struct Block {
 
 impl Block {
     /// Load the block from the disk.
-    pub fn load(block_device: &Arc<dyn BlockDevice>, offset: usize) -> Self {
-        let data = block_device.read_offset(offset);
-        Block {
+    pub fn load(block_device: &Arc<dyn BlockDevice>, offset: usize) -> Result<Self> {
+        let data = block_device.read_block_checked(offset)?;
+        Ok(Block {
             disk_offset: offset,
             data,
-        }
+        })
     }
 
     /// Load the block from inode block
@@ -74,7 +84,8 @@ impl Block {
 }
 
 impl Block {
-    pub fn sync_blk_to_disk(&self, block_device: &Arc<dyn BlockDevice>) {
-        block_device.write_offset(self.disk_offset, &self.data);
+    pub fn sync_blk_to_disk(&self, block_device: &Arc<dyn BlockDevice>) -> Result<()> {
+        block_device.write_offset(self.disk_offset, &self.data)?;
+        Ok(())
     }
 }

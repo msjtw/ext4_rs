@@ -47,7 +47,7 @@ impl Ext4 {
                 let next_block = search_path.path.last().unwrap().index.unwrap().leaf_lo;
                 let mut next_data = self
                     .block_device
-                    .read_offset(next_block as usize * BLOCK_SIZE);
+                    .read_block_checked(next_block as usize * BLOCK_SIZE)?;
                 node = ExtentNode::load_from_data_mut(&mut next_data, false)?;
                 depth -= 1;
                 search_path.depth += 1;
@@ -64,7 +64,8 @@ impl Ext4 {
                 index: None,
                 extent: Some(extent),
                 position: pos,
-                pblock: lblock.checked_sub(extent.first_block)
+                pblock: lblock
+                    .checked_sub(extent.first_block)
                     .filter(|&delta| delta < u32::from(extent.get_actual_len()))
                     .map_or(0, |delta| extent.get_pblock() + u64::from(delta)),
                 pblock_of_node,
@@ -151,7 +152,8 @@ impl Ext4 {
             if pos < last_extent_pos
                 && ((ex.first_block + ex.block_count as u32) < newex.first_block)
             {
-                if let Ok(next_extent) = self.get_extent_from_node(node, pos + 1) {
+                {
+                    let next_extent = self.get_extent_from_node(node, pos + 1)?;
                     if self.can_merge(&next_extent, newex) {
                         self.merge_extent(&search_path, newex, &next_extent)?;
                         return Ok(());
@@ -167,7 +169,8 @@ impl Ext4 {
             // merge:    |<---newex--->|<---found_ext--->|....|<---ext2--->|
             //           0            20                30    40          50
             if pos > 0 && (newex.first_block + newex.block_count as u32) < ex.first_block {
-                if let Ok(mut prev_extent) = self.get_extent_from_node(node, pos - 1) {
+                {
+                    let mut prev_extent = self.get_extent_from_node(node, pos - 1)?;
                     if self.can_merge(&prev_extent, newex) {
                         self.merge_extent(&search_path, &mut prev_extent, newex)?;
                         return Ok(());
@@ -209,7 +212,7 @@ impl Ext4 {
     fn get_extent_from_node(&self, node: &ExtentPathNode, pos: usize) -> Result<Ext4Extent> {
         let data = self
             .block_device
-            .read_offset(node.pblock as usize * BLOCK_SIZE);
+            .read_block_checked(node.pblock as usize * BLOCK_SIZE)?;
         let extent_node = ExtentNode::load_from_data(&data, false).unwrap();
 
         match extent_node.get_extent(pos) {
@@ -222,7 +225,7 @@ impl Ext4 {
     fn get_index_from_node(&self, node: &ExtentPathNode, pos: usize) -> Result<Ext4ExtentIndex> {
         let data = self
             .block_device
-            .read_offset(node.pblock as usize * BLOCK_SIZE);
+            .read_block_checked(node.pblock as usize * BLOCK_SIZE)?;
         let extent_node = ExtentNode::load_from_data(&data, false).unwrap();
 
         extent_node.get_index(pos)
@@ -331,7 +334,7 @@ impl Ext4 {
             let block = node.pblock_of_node;
             let new_ex_offset = core::mem::size_of::<Ext4ExtentHeader>()
                 + core::mem::size_of::<Ext4Extent>() * (node.position);
-            let mut ext4block = Block::load(&self.block_device, block * BLOCK_SIZE);
+            let mut ext4block = Block::load(&self.block_device, block * BLOCK_SIZE)?;
             let left_ext: &mut Ext4Extent = ext4block.read_offset_as_mut(new_ex_offset);
 
             let unwritten = left_ext.is_unwritten();
@@ -344,7 +347,7 @@ impl Ext4 {
             log::info!("[merge_extent] Updated on-disk extent: logical block {}, physical block {}, length {}", 
                 left_ext.first_block, left_ext.get_pblock(), left_ext.get_actual_len());
 
-            ext4block.sync_blk_to_disk(&self.block_device);
+            ext4block.sync_blk_to_disk(&self.block_device)?;
             log::info!("[merge_extent] Synced merged extent to disk");
         }
 
@@ -397,7 +400,7 @@ impl Ext4 {
                 *inode_ref.inode.root_extent_mut_at(node.position) = *new_extent;
                 inode_ref.inode.root_extent_header_mut().entries_count += 1;
 
-                self.write_back_inode(inode_ref);
+                self.write_back_inode(inode_ref)?;
 
                 // Add debug logs after successful insertion at root node
                 log::debug!("[insert_new_extent] Successfully inserted at root:");
@@ -448,7 +451,7 @@ impl Ext4 {
 
             // load block
             let node_block = node.pblock_of_node;
-            let mut ext4block = Block::load(&self.block_device, node_block * BLOCK_SIZE);
+            let mut ext4block = Block::load(&self.block_device, node_block * BLOCK_SIZE)?;
             let new_ex_offset = core::mem::size_of::<Ext4ExtentHeader>()
                 + core::mem::size_of::<Ext4Extent>() * (node.position + 1);
 
@@ -468,7 +471,7 @@ impl Ext4 {
             // Complete block processing and sync to disk first
             let node_header_entries = header.entries_count;
             let node_header_max = header.max_entries_count;
-            ext4block.sync_blk_to_disk(&self.block_device);
+            ext4block.sync_blk_to_disk(&self.block_device)?;
 
             // Set the checksum for the updated extent block
             if let Err(e) = self.set_extent_block_checksum(inode_ref, node_block) {
@@ -563,7 +566,7 @@ impl Ext4 {
         log::info!("[ext_grow_indepth] Allocated new block: {}", new_block);
 
         // Load new block
-        let mut new_ext4block = Block::load(&self.block_device, new_block as usize * BLOCK_SIZE);
+        let mut new_ext4block = Block::load(&self.block_device, new_block as usize * BLOCK_SIZE)?;
         log::info!("[ext_grow_indepth] Loaded new block");
 
         // Clear new block to ensure no garbage data
@@ -623,7 +626,7 @@ impl Ext4 {
             new_header.magic, new_header.entries_count, new_header.max_entries_count, new_header.depth);
 
         // Set checksum for the new extent block
-        new_ext4block.sync_blk_to_disk(&self.block_device);
+        new_ext4block.sync_blk_to_disk(&self.block_device)?;
         // Set the checksum for the new extent block
         if let Err(e) = self.set_extent_block_checksum(inode_ref, new_block as usize) {
             log::warn!(
@@ -676,7 +679,7 @@ impl Ext4 {
         }
 
         // Write updated inode back to disk
-        self.write_back_inode(inode_ref);
+        self.write_back_inode(inode_ref)?;
         log::info!("[ext_grow_indepth] Wrote updated inode back to disk");
 
         log::info!("[ext_grow_indepth] Completed - Final tree state:");
@@ -804,7 +807,7 @@ impl Ext4 {
                     i -= 1;
                     continue;
                 }
-                let ext4block = Block::load(&self.block_device, node_pblock * BLOCK_SIZE);
+                let ext4block = Block::load(&self.block_device, node_pblock * BLOCK_SIZE)?;
 
                 let header = search_path.path[i as usize].header;
                 let entries_count = header.entries_count;
@@ -862,7 +865,7 @@ impl Ext4 {
             // | ext1   | ext2   |..|last_ext|
             // +--------+--------+..+--------+
             let header = search_path.path[i as usize].header;
-            if self.more_to_rm(&search_path.path[i as usize], to) {
+            if self.more_to_rm(&search_path.path[i as usize], to)? {
                 // todo
                 // load next idx
 
@@ -930,7 +933,7 @@ impl Ext4 {
             // we are at root
             Block::load_inode_root_block(&inode_ref.inode.block)
         } else {
-            Block::load(&self.block_device, node_disk_pos)
+            Block::load(&self.block_device, node_disk_pos)?
         };
 
         // depth 2 (leaf nodes)
@@ -992,7 +995,7 @@ impl Ext4 {
             //                                  new_start
 
             // Remove blocks within the extent
-            self.ext_remove_blocks(inode_ref, ex, start, start + len as u32 - 1);
+            self.ext_remove_blocks(inode_ref, ex, start, start + len as u32 - 1)?;
 
             ex.first_block = new_start;
             // log::trace!("after remove leaf ex first_block {:x?}", ex.first_block);
@@ -1045,9 +1048,9 @@ impl Ext4 {
                 core::slice::from_raw_parts(ptr, 15)
             };
             inode_ref.inode.block.copy_from_slice(data);
-            self.write_back_inode(inode_ref);
+            self.write_back_inode(inode_ref)?;
         } else {
-            ext4block.sync_blk_to_disk(&self.block_device);
+            ext4block.sync_blk_to_disk(&self.block_device)?;
             if let Err(e) =
                 self.set_extent_block_checksum(inode_ref, path.path[depth as usize].pblock_of_node)
             {
@@ -1080,11 +1083,16 @@ impl Ext4 {
         Ok(EOK)
     }
 
-    fn ext_remove_index_block(&self, inode_ref: &mut Ext4InodeRef, index: &mut Ext4ExtentIndex) {
+    fn ext_remove_index_block(
+        &self,
+        inode_ref: &mut Ext4InodeRef,
+        index: &mut Ext4ExtentIndex,
+    ) -> Result<()> {
         let block_to_free = index.get_pblock();
 
         // log::trace!("remove index's block {:x?}", block_to_free);
-        self.balloc_free_blocks(inode_ref, block_to_free as _, 1);
+        self.balloc_free_blocks(inode_ref, block_to_free as _, 1)?;
+        Ok(())
     }
 
     fn ext_remove_idx(
@@ -1119,7 +1127,7 @@ impl Ext4 {
         let mut ext4block = if node_disk_pos == 0 {
             Block::load_inode_root_block(&inode_ref.inode.block)
         } else {
-            Block::load(&self.block_device, node_disk_pos)
+            Block::load(&self.block_device, node_disk_pos)?
         };
 
         // If current index is not the last one, move subsequent indexes forward
@@ -1152,16 +1160,16 @@ impl Ext4 {
                 core::slice::from_raw_parts(ptr, 15)
             };
             inode_ref.inode.block.copy_from_slice(data);
-            self.write_back_inode(inode_ref);
+            self.write_back_inode(inode_ref)?;
         } else {
-            ext4block.sync_blk_to_disk(&self.block_device);
+            ext4block.sync_blk_to_disk(&self.block_device)?;
             if let Err(e) = self.set_extent_block_checksum(inode_ref, node_pblock) {
                 log::warn!("Failed to set extent block checksum: {:?}", e);
             }
         }
 
         // Free the index block
-        self.ext_remove_index_block(inode_ref, &mut path.path[i].index.unwrap());
+        self.ext_remove_index_block(inode_ref, &mut path.path[i].index.unwrap())?;
 
         // If we're not at the root, check if we need to update the parent node index
         let mut idx = i;
@@ -1175,7 +1183,7 @@ impl Ext4 {
             let current_index = &path.path[idx].index.unwrap();
 
             parent_index.first_block = current_index.first_block;
-            self.write_back_inode(inode_ref);
+            self.write_back_inode(inode_ref)?;
 
             idx -= 1;
         }
@@ -1242,45 +1250,46 @@ impl Ext4 {
         ex: &mut Ext4Extent,
         from: u32,
         to: u32,
-    ) {
+    ) -> Result<()> {
         let len = to - from + 1;
         let num = from - ex.first_block;
         let start: u32 = ex.get_pblock() as u32 + num;
-        self.balloc_free_blocks(inode_ref, start as _, len);
+        self.balloc_free_blocks(inode_ref, start as _, len)?;
+        Ok(())
     }
 
-    pub fn more_to_rm(&self, path: &ExtentPathNode, to: u32) -> bool {
+    pub fn more_to_rm(&self, path: &ExtentPathNode, to: u32) -> Result<bool> {
         let header = path.header;
 
         // No Sibling exists
         if header.entries_count == 1 {
-            return false;
+            return Ok(false);
         }
 
         let pos = path.position;
         if pos > header.entries_count as usize - 1 {
-            return false;
+            return Ok(false);
         }
 
         // Check if index is out of bounds
         if let Some(index) = path.index {
             let last_index_pos = header.entries_count as usize - 1;
             let node_disk_pos = path.pblock_of_node * BLOCK_SIZE;
-            let ext4block = Block::load(&self.block_device, node_disk_pos);
+            let ext4block = Block::load(&self.block_device, node_disk_pos)?;
             let last_index: Ext4ExtentIndex =
                 ext4block.read_offset_as(size_of::<Ext4ExtentIndex>() * last_index_pos);
 
             if path.position > last_index_pos || index.first_block > last_index.first_block {
-                return false;
+                return Ok(false);
             }
 
             // Check if index's first_block is greater than 'to'
             if index.first_block > to {
-                return false;
+                return Ok(false);
             }
         }
 
-        true
+        Ok(true)
     }
 }
 
@@ -1297,7 +1306,7 @@ impl Ext4 {
         }
 
         // Load the extent block
-        let mut ext4block = Block::load(&self.block_device, block_addr * BLOCK_SIZE);
+        let mut ext4block = Block::load(&self.block_device, block_addr * BLOCK_SIZE)?;
 
         // Get the extent header
         let header = ext4block.read_offset_as::<Ext4ExtentHeader>(0);
@@ -1324,7 +1333,7 @@ impl Ext4 {
         tail.et_checksum = checksum;
 
         // Write back the block
-        ext4block.sync_blk_to_disk(&self.block_device);
+        ext4block.sync_blk_to_disk(&self.block_device)?;
 
         Ok(())
     }

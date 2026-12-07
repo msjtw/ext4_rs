@@ -25,7 +25,7 @@ impl Ext4 {
 
         // at this point should insert to existing block
         self.dir_add_entry(parent, child, name)?;
-        self.write_back_inode_without_csum(parent);
+        self.write_back_inode_without_csum(parent)?;
 
         // If this is the first link. add '.' and '..' entries
         if child.inode.is_dir() {
@@ -66,19 +66,19 @@ impl Ext4 {
     ///
     /// Returns:
     pub fn create(&self, parent: u32, name: &str, inode_mode: u16) -> Result<Ext4InodeRef> {
-        let mut parent_inode_ref = self.get_inode_ref(parent);
+        let mut parent_inode_ref = self.get_inode_ref(parent)?;
 
         // let mut child_inode_ref = self.create_inode(inode_mode)?;
         let init_child_ref = self.create_inode(inode_mode)?;
 
-        self.write_back_inode_without_csum(&init_child_ref);
+        self.write_back_inode_without_csum(&init_child_ref)?;
         // load new
-        let mut child_inode_ref = self.get_inode_ref(init_child_ref.inode_num);
+        let mut child_inode_ref = self.get_inode_ref(init_child_ref.inode_num)?;
 
         self.link(&mut parent_inode_ref, &mut child_inode_ref, name)?;
 
-        self.write_back_inode(&mut parent_inode_ref);
-        self.write_back_inode(&mut child_inode_ref);
+        self.write_back_inode(&mut parent_inode_ref)?;
+        self.write_back_inode(&mut child_inode_ref)?;
 
         Ok(child_inode_ref)
     }
@@ -134,7 +134,7 @@ impl Ext4 {
         uid: u16,
         gid: u16,
     ) -> Result<Ext4InodeRef> {
-        let mut parent_inode_ref = self.get_inode_ref(parent);
+        let mut parent_inode_ref = self.get_inode_ref(parent)?;
 
         // let mut child_inode_ref = self.create_inode(inode_mode)?;
         let mut init_child_ref = self.create_inode(inode_mode)?;
@@ -142,14 +142,14 @@ impl Ext4 {
         init_child_ref.inode.set_uid(uid);
         init_child_ref.inode.set_gid(gid);
 
-        self.write_back_inode_without_csum(&init_child_ref);
+        self.write_back_inode_without_csum(&init_child_ref)?;
         // load new
-        let mut child_inode_ref = self.get_inode_ref(init_child_ref.inode_num);
+        let mut child_inode_ref = self.get_inode_ref(init_child_ref.inode_num)?;
 
         self.link(&mut parent_inode_ref, &mut child_inode_ref, name)?;
 
-        self.write_back_inode(&mut parent_inode_ref);
-        self.write_back_inode(&mut child_inode_ref);
+        self.write_back_inode(&mut parent_inode_ref)?;
+        self.write_back_inode(&mut child_inode_ref)?;
 
         Ok(child_inode_ref)
     }
@@ -172,7 +172,7 @@ impl Ext4 {
         }
 
         // get the inode reference
-        let inode_ref = self.get_inode_ref(inode);
+        let inode_ref = self.get_inode_ref(inode)?;
         let file_size = inode_ref.inode.size();
         let total_blocks = (file_size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
 
@@ -219,7 +219,7 @@ impl Ext4 {
             // read data
             let data = self
                 .block_device
-                .read_offset(pblock_idx as usize * BLOCK_SIZE);
+                .read_block_checked(pblock_idx as usize * BLOCK_SIZE)?;
 
             // copy data to read buffer
             read_buf[cursor..cursor + adjust_read_size].copy_from_slice(
@@ -260,7 +260,7 @@ impl Ext4 {
             // read data
             let data = self
                 .block_device
-                .read_offset(pblock_idx as usize * BLOCK_SIZE);
+                .read_block_checked(pblock_idx as usize * BLOCK_SIZE)?;
             // log::trace!("[Read] Read block data - physical_block: {}, data_len: {}", pblock_idx, data.len());
 
             // copy data to read buffer
@@ -288,17 +288,18 @@ impl Ext4 {
         if write_buf.is_empty() {
             return Ok(0);
         }
-        let end = (offset as u64).checked_add(write_buf.len() as u64)
+        let end = (offset as u64)
+            .checked_add(write_buf.len() as u64)
             .filter(|&end| end <= EXT4_MAX_FILE_SIZE && end <= usize::MAX as u64)
             .ok_or(Errno::EFBIG)?;
-        let mut node = self.get_inode_ref(inode);
+        let mut node = self.get_inode_ref(inode)?;
         let old_size = node.inode.size();
         let block_size = BLOCK_SIZE as u64;
         let old_blocks = old_size.div_ceil(block_size);
         let needed = end.div_ceil(block_size).saturating_sub(old_blocks);
         let mut mapped = old_blocks;
         if needed != 0 {
-            let available = self.current_superblock().free_blocks_count().min(needed);
+            let available = self.current_superblock()?.free_blocks_count().min(needed);
             if (old_blocks + available) * block_size <= offset as u64 {
                 return Err(Errno::ENOSPC.into());
             }
@@ -309,7 +310,7 @@ impl Ext4 {
         if end <= offset as u64 {
             if mapped > old_blocks {
                 self.extent_remove_space(&mut node, old_blocks as u32, EXT_MAX_BLOCKS)?;
-                self.write_back_inode(&mut node);
+                self.write_back_inode(&mut node)?;
             }
             return Err(Errno::ENOSPC.into());
         }
@@ -317,28 +318,31 @@ impl Ext4 {
         while pos < end {
             let logical = pos / block_size;
             let physical = self.get_pblock_idx(&node, logical as u32)?;
-            let disk_offset = physical.checked_mul(block_size)
-                .and_then(|n| usize::try_from(n).ok()).ok_or(Errno::EFBIG)?;
+            let disk_offset = physical
+                .checked_mul(block_size)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(Errno::EFBIG)?;
             let start = (pos % block_size) as usize;
             let limit = end.min((logical + 1) * block_size);
             let count = (limit - pos) as usize;
             let mut data = if logical >= old_blocks || count == BLOCK_SIZE {
                 vec![0; BLOCK_SIZE]
             } else {
-                self.block_device.read_offset(disk_offset)
+                self.block_device.read_block_checked(disk_offset)?
             };
             let gap = (offset as u64).saturating_sub(pos).min(count as u64) as usize;
             data[start..start + gap].fill(0);
             if count > gap {
                 let src = (pos + gap as u64 - offset as u64) as usize;
-                data[start + gap..start + count].copy_from_slice(&write_buf[src..src + count - gap]);
+                data[start + gap..start + count]
+                    .copy_from_slice(&write_buf[src..src + count - gap]);
             }
-            self.block_device.write_offset(disk_offset, &data);
+            self.block_device.write_offset(disk_offset, &data)?;
             pos = limit;
         }
         if end > old_size {
             node.inode.set_size(end);
-            self.write_back_inode(&mut node);
+            self.write_back_inode(&mut node)?;
         }
         Ok((end - offset as u64) as usize)
     }
@@ -357,7 +361,7 @@ impl Ext4 {
         let mut nameoff = 0;
         let child_inode = self.generic_open(path, &mut parent_inode_num, false, 0, &mut nameoff)?;
 
-        let mut child_inode_ref = self.get_inode_ref(child_inode);
+        let mut child_inode_ref = self.get_inode_ref(child_inode)?;
         let child_link_cnt = child_inode_ref.inode.links_count();
         if child_link_cnt == 1 {
             self.truncate_inode(&mut child_inode_ref, 0)?;
@@ -369,7 +373,7 @@ impl Ext4 {
         let len = path_check(p, &mut is_goal);
 
         // load parent
-        let mut parent_inode_ref = self.get_inode_ref(parent_inode_num);
+        let mut parent_inode_ref = self.get_inode_ref(parent_inode_num)?;
 
         let r = self.unlink(&mut parent_inode_ref, &mut child_inode_ref, &p[..len])?;
 
@@ -407,7 +411,7 @@ impl Ext4 {
         }
 
         inode_ref.inode.set_size(new_size);
-        self.write_back_inode(inode_ref);
+        self.write_back_inode(inode_ref)?;
 
         Ok(EOK)
     }

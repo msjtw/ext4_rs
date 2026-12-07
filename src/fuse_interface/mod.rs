@@ -21,7 +21,7 @@ impl Ext4 {
 
         let inode_num = search_result.dentry.inode;
 
-        let inode_ref = self.get_inode_ref(inode_num);
+        let inode_ref = self.get_inode_ref(inode_num)?;
         let file_attr = FileAttr::from_inode_ref(&inode_ref);
 
         Ok(file_attr)
@@ -29,7 +29,7 @@ impl Ext4 {
 
     /// Get file attributes.
     pub fn fuse_getattr(&self, ino: u64) -> Result<FileAttr> {
-        let inode_ref = self.get_inode_ref(ino as u32);
+        let inode_ref = self.get_inode_ref(ino as u32)?;
         let file_attr = FileAttr::from_inode_ref(&inode_ref);
         Ok(file_attr)
     }
@@ -50,8 +50,8 @@ impl Ext4 {
         chgtime: Option<u32>,
         bkuptime: Option<u32>,
         flags: Option<u32>,
-    ) {
-        let mut inode_ref = self.get_inode_ref(ino as u32);
+    ) -> Result<()> {
+        let mut inode_ref = self.get_inode_ref(ino as u32)?;
 
         let mut attr = FileAttr::default();
 
@@ -105,12 +105,13 @@ impl Ext4 {
 
         inode_ref.set_attr(&attr);
 
-        self.write_back_inode(&mut inode_ref);
+        self.write_back_inode(&mut inode_ref)?;
+        Ok(())
     }
 
     /// Read symbolic link.
     fn fuse_readlink(&mut self, ino: u64) -> Result<Vec<u8>> {
-        let inode_ref = self.get_inode_ref(ino as u32);
+        let inode_ref = self.get_inode_ref(ino as u32)?;
         let file_size = inode_ref.inode.size();
         let mut read_buf = vec![0; file_size as usize];
         let read_size = self.read_at(ino as u32, 0, &mut read_buf)?;
@@ -208,7 +209,7 @@ impl Ext4 {
         let mut nameoff = 0;
         let child_inode = self.generic_open(name, &mut parent_inode, false, 0, &mut nameoff)?;
 
-        let mut child_inode_ref = self.get_inode_ref(child_inode);
+        let mut child_inode_ref = self.get_inode_ref(child_inode)?;
         let child_link_cnt = child_inode_ref.inode.links_count();
         if child_link_cnt == 1 {
             self.truncate_inode(&mut child_inode_ref, 0)?;
@@ -220,7 +221,7 @@ impl Ext4 {
         let len = path_check(p, &mut is_goal);
 
         // load parent
-        let mut parent_inode_ref = self.get_inode_ref(parent_inode);
+        let mut parent_inode_ref = self.get_inode_ref(parent_inode)?;
 
         let r = self.unlink(&mut parent_inode_ref, &mut child_inode_ref, &p[..len])?;
 
@@ -232,14 +233,14 @@ impl Ext4 {
 
         let r = self.dir_find_entry(parent as u32, name, &mut search_result)?;
 
-        let mut parent_inode_ref = self.get_inode_ref(parent as u32);
-        let mut child_inode_ref = self.get_inode_ref(search_result.dentry.inode);
+        let mut parent_inode_ref = self.get_inode_ref(parent as u32)?;
+        let mut child_inode_ref = self.get_inode_ref(search_result.dentry.inode)?;
 
         self.truncate_inode(&mut child_inode_ref, 0)?;
 
         self.unlink(&mut parent_inode_ref, &mut child_inode_ref, name)?;
 
-        self.write_back_inode(&mut parent_inode_ref);
+        self.write_back_inode(&mut parent_inode_ref)?;
 
         // to do
         // ext4_inode_set_del_time
@@ -271,8 +272,8 @@ impl Ext4 {
     ///
     ///
     pub fn fuse_link(&mut self, ino: u64, newparent: u64, newname: &str) -> Result<usize> {
-        let mut parent_inode_ref = self.get_inode_ref(newparent as u32);
-        let mut child_inode_ref = self.get_inode_ref(ino as u32);
+        let mut parent_inode_ref = self.get_inode_ref(newparent as u32)?;
+        let mut child_inode_ref = self.get_inode_ref(ino as u32)?;
 
         // to do if child already exists we should not add . and .. in child directory
         self.link(&mut parent_inode_ref, &mut child_inode_ref, newname)?;
@@ -289,7 +290,7 @@ impl Ext4 {
     /// filesystem may set, to change the way the file is opened. See fuse_file_info
     /// structure in <fuse_common.h> for more details.
     pub fn fuse_open(&mut self, ino: u64, flags: i32) -> Result<usize> {
-        let inode_ref = self.get_inode_ref(ino as u32);
+        let inode_ref = self.get_inode_ref(ino as u32)?;
 
         // check permission
         let file_type = inode_ref.inode.file_type();
@@ -375,7 +376,7 @@ impl Ext4 {
     /// directory stream operations in case the contents of the directory can change
     /// between opendir and releasedir.
     pub fn fuse_opendir(&mut self, ino: u64, flags: i32) -> Result<usize> {
-        let inode_ref = self.get_inode_ref(ino as u32);
+        let inode_ref = self.get_inode_ref(ino as u32)?;
 
         // 检查是否为目录
         if !inode_ref.inode.is_dir() {
@@ -398,7 +399,7 @@ impl Ext4 {
     /// value set by the opendir method, or will be undefined if the opendir method
     /// didn't set any value.
     pub fn fuse_readdir(&self, ino: u64, fh: u64, offset: i64) -> Result<Vec<Ext4DirEntry>> {
-        let mut entries = self.dir_get_entries(ino as u32);
+        let mut entries = self.dir_get_entries(ino as u32)?;
         entries = entries[offset as usize..].to_vec();
         Ok(entries)
     }
@@ -425,7 +426,7 @@ impl Ext4 {
         let mut search_result = Ext4DirSearchResult::new(Ext4DirEntry::default());
         let r = self.dir_find_entry(parent as u32, name, &mut search_result);
         if r.is_ok() {
-            let inode_ref = self.get_inode_ref(search_result.dentry.inode);
+            let inode_ref = self.get_inode_ref(search_result.dentry.inode)?;
 
             // check permission
             let file_perm = inode_ref.inode.file_perm();
@@ -466,10 +467,17 @@ impl Ext4 {
     /// int faccessat(int dirfd, const char *pathname, int mode, int flags);
     ///
     /// uid and gid come from request
-    pub fn fuse_access(&mut self, ino: u64, uid: u16, gid: u16, mode: u16, mask: i32) -> bool {
-        let inode_ref = self.get_inode_ref(ino as u32);
+    pub fn fuse_access(
+        &mut self,
+        ino: u64,
+        uid: u16,
+        gid: u16,
+        mode: u16,
+        mask: i32,
+    ) -> Result<bool> {
+        let inode_ref = self.get_inode_ref(ino as u32)?;
 
-        inode_ref.inode.check_access(uid, gid, mode, mask as u16)
+        Ok(inode_ref.inode.check_access(uid, gid, mode, mask as u16))
     }
 
     /// Get file system statistics.
@@ -477,7 +485,7 @@ impl Ext4 {
     /// int stat(const char *restrict pathname, struct stat *restrict statbuf);
     /// int fstatat(int dirfd, const char *restrict pathname, struct stat *restrict statbuf, int flags);
     pub fn fuse_statfs(&mut self, ino: u64) -> Result<LinuxStat> {
-        let inode_ref = self.get_inode_ref(ino as u32);
+        let inode_ref = self.get_inode_ref(ino as u32)?;
         let linux_stat = LinuxStat::from_inode_ref(&inode_ref);
         Ok(linux_stat)
     }

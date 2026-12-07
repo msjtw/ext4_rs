@@ -9,14 +9,18 @@ use std::{
 struct Image(File);
 
 impl BlockDevice for Image {
-    fn read_offset(&self, offset: usize) -> Vec<u8> {
+    fn read_offset(&self, offset: usize) -> Result<Vec<u8>, ext4_rs::Ext4Error> {
         let mut bytes = vec![0; BLOCK_SIZE];
-        self.0.read_exact_at(&mut bytes, offset as u64).unwrap();
-        bytes
+        self.0
+            .read_exact_at(&mut bytes, offset as u64)
+            .map_err(|_| ext4_rs::Errno::EIO)?;
+        Ok(bytes)
     }
 
-    fn write_offset(&self, offset: usize, bytes: &[u8]) {
-        self.0.write_all_at(bytes, offset as u64).unwrap();
+    fn write_offset(&self, offset: usize, bytes: &[u8]) -> Result<(), ext4_rs::Ext4Error> {
+        self.0
+            .write_all_at(bytes, offset as u64)
+            .map_err(|_| ext4_rs::Errno::EIO.into())
     }
 }
 
@@ -48,13 +52,14 @@ fn create_overwrite_and_reopen() {
         .unwrap()
         .success());
     let device = Arc::new(Image(file));
-    let fs = Ext4::open(device.clone());
+    let fs = Ext4::open(device.clone()).unwrap();
     let inode = fs.create(2, "created", 0o100644).unwrap().inode_num;
     let mut expected = vec![0x51; 3 * BLOCK_SIZE + 1];
     assert_eq!(fs.write_at(inode, 0, &expected).unwrap(), expected.len());
     assert_eq!(fs.write_at(inode, 7, b"xyz").unwrap(), 3);
     expected[7..10].copy_from_slice(b"xyz");
-    fs.truncate_inode(&mut fs.get_inode_ref(inode), 13).unwrap();
+    fs.truncate_inode(&mut fs.get_inode_ref(inode).unwrap(), 13)
+        .unwrap();
     expected.truncate(13);
     expected.resize(2 * BLOCK_SIZE + 9, 0);
     assert_eq!(fs.write_at(inode, expected.len(), b"end").unwrap(), 3);
@@ -64,11 +69,17 @@ fn create_overwrite_and_reopen() {
     let payload = vec![0x5a; 32 << 20];
     let copied = fs.write_at(filler, 0, &payload).unwrap();
     assert!(copied > 0 && copied < payload.len());
-    assert_eq!(fs.get_inode_ref(filler).inode.size(), copied as u64);
-    assert_eq!(fs.write_at(filler, copied, b"!").unwrap_err().error(), ext4_rs::Errno::ENOSPC);
+    assert_eq!(
+        fs.get_inode_ref(filler).unwrap().inode.size(),
+        copied as u64
+    );
+    assert_eq!(
+        fs.write_at(filler, copied, b"!").unwrap_err().error(),
+        ext4_rs::Errno::ENOSPC
+    );
     drop(fs);
     device.0.sync_all().unwrap();
-    let fs = Ext4::open(device);
+    let fs = Ext4::open(device).unwrap();
     let mut actual = vec![0; expected.len() + 1];
     assert_eq!(fs.read_at(inode, 0, &mut actual).unwrap(), expected.len());
     assert_eq!(&actual[..expected.len()], expected);
@@ -84,4 +95,84 @@ fn create_overwrite_and_reopen() {
         path.display()
     );
     std::fs::remove_file(path).unwrap();
+}
+
+// Fail exactly one transfer. Subsequent transfers count as a test failure even
+// if the caller eventually returns EIO.
+struct FaultImage {
+    bytes: std::sync::Mutex<Vec<u8>>,
+    calls: std::sync::atomic::AtomicUsize,
+    fail_at: usize,
+}
+
+impl FaultImage {
+    fn transfer(&self) -> Result<(), ext4_rs::Ext4Error> {
+        let n = self
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            n <= self.fail_at,
+            "continued after failed transfer {}",
+            self.fail_at
+        );
+        if n == self.fail_at {
+            Err(ext4_rs::Errno::EIO.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl BlockDevice for FaultImage {
+    fn read_offset(&self, offset: usize) -> Result<Vec<u8>, ext4_rs::Ext4Error> {
+        self.transfer()?;
+        Ok(self.bytes.lock().unwrap()[offset..offset + BLOCK_SIZE].to_vec())
+    }
+    fn write_offset(&self, offset: usize, data: &[u8]) -> Result<(), ext4_rs::Ext4Error> {
+        self.transfer()?;
+        self.bytes.lock().unwrap()[offset..offset + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+}
+
+#[test]
+fn io_failure_stops_each_operation() {
+    let path = std::env::temp_dir().join(format!("ext4-fault-{}.img", std::process::id()));
+    File::create_new(&path).unwrap().set_len(4 << 20).unwrap();
+    assert!(Command::new("mkfs.ext4")
+        .args([
+            "-q",
+            "-F",
+            "-b",
+            "4096",
+            "-I",
+            "256",
+            "-O",
+            "none,extent,filetype,sparse_super,large_file,64bit"
+        ])
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let original = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let exercise = |device| -> Result<(), ext4_rs::Ext4Error> {
+        let fs = Ext4::open(device)?;
+        let inode = fs.create(2, "file", 0o100600)?.inode_num;
+        fs.write_at(inode, 0, &[7; BLOCK_SIZE + 1])?;
+        fs.read_at(inode, 1, &mut [0; 11])?;
+        fs.truncate_inode(&mut fs.get_inode_ref(inode)?, 0)?;
+        Ok(())
+    };
+    for fail_at in 0.. {
+        let device = Arc::new(FaultImage {
+            bytes: std::sync::Mutex::new(original.clone()),
+            calls: 0.into(),
+            fail_at,
+        });
+        match exercise(device) {
+            Ok(()) => break,
+            Err(e) => assert_eq!(e.error(), ext4_rs::Errno::EIO),
+        }
+    }
 }

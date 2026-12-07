@@ -20,7 +20,7 @@ impl Ext4 {
         result: &mut Ext4DirSearchResult,
     ) -> Result<usize> {
         // load parent inode
-        let parent = self.get_inode_ref(parent_inode);
+        let parent = self.get_inode_ref(parent_inode)?;
         if !parent.inode.is_dir() {
             return_errno_with_message!(Errno::ENOTDIR, "dir_find_entry on non-directory inode");
         }
@@ -38,7 +38,8 @@ impl Ext4 {
         while iblock < total_blocks {
             let search_path = self.find_extent(&parent, iblock as u32);
 
-            if let Ok(path) = search_path {
+            {
+                let path = search_path?;
                 // get the last path
                 let path = path.path.last().unwrap();
 
@@ -46,7 +47,7 @@ impl Ext4 {
                 fblock = path.pblock;
 
                 // load physical block
-                let mut ext4block = Block::load(&self.block_device, fblock as usize * BLOCK_SIZE);
+                let mut ext4block = Block::load(&self.block_device, fblock as usize * BLOCK_SIZE)?;
 
                 // find entry in block
                 let r = self.dir_find_in_block(&ext4block, name, result);
@@ -55,8 +56,6 @@ impl Ext4 {
                     result.pblock_id = fblock as usize;
                     return Ok(EOK);
                 }
-            } else {
-                return_errno_with_message!(Errno::ENOENT, "dir search fail")
             }
             // go to next block
             iblock += 1
@@ -106,15 +105,15 @@ impl Ext4 {
     ///
     /// Returns:
     /// `Vec<Ext4DirEntry>` - list of directory entries
-    pub fn dir_get_entries(&self, inode: u32) -> Vec<Ext4DirEntry> {
+    pub fn dir_get_entries(&self, inode: u32) -> Result<Vec<Ext4DirEntry>> {
         let mut entries = Vec::new();
 
         // load inode
-        let inode_ref = self.get_inode_ref(inode);
+        let inode_ref = self.get_inode_ref(inode)?;
         // We return an empty Vec rather than panicking when the caller
         // hands us a non-directory inode
         if !inode_ref.inode.is_dir() {
-            return entries;
+            return Ok(entries);
         }
 
         // calculate total blocks
@@ -129,7 +128,8 @@ impl Ext4 {
             // get physical block id of a logical block id
             let search_path = self.find_extent(&inode_ref, iblock as u32);
 
-            if let Ok(path) = search_path {
+            {
+                let path = search_path?;
                 // get the last path
                 let path = path.path.last().unwrap();
 
@@ -137,7 +137,7 @@ impl Ext4 {
                 let fblock = path.pblock;
 
                 // load physical block
-                let ext4block = Block::load(&self.block_device, fblock as usize * BLOCK_SIZE);
+                let ext4block = Block::load(&self.block_device, fblock as usize * BLOCK_SIZE)?;
                 let mut offset = 0;
 
                 // iterate all entries in a block
@@ -153,7 +153,7 @@ impl Ext4 {
             // go ot next block
             iblock += 1;
         }
-        entries
+        Ok(entries)
     }
 
     pub fn dir_set_csum(&self, dst_blk: &mut Block, ino_gen: u32) {
@@ -204,14 +204,19 @@ impl Ext4 {
             let pblock = self.get_pblock_idx(parent, iblock as u32)?;
 
             // load physical block
-            let mut ext4block = Block::load(&self.block_device, pblock as usize * BLOCK_SIZE);
+            let mut ext4block = Block::load(&self.block_device, pblock as usize * BLOCK_SIZE)?;
 
-            let result = self.try_insert_to_existing_block(&mut ext4block, name, child.inode_num, &entry_type);
+            let result = self.try_insert_to_existing_block(
+                &mut ext4block,
+                name,
+                child.inode_num,
+                &entry_type,
+            );
 
             if result.is_ok() {
                 // set checksum
                 self.dir_set_csum(&mut ext4block, parent.inode.generation());
-                ext4block.sync_blk_to_disk(&self.block_device);
+                ext4block.sync_blk_to_disk(&self.block_device)?;
 
                 return Ok(EOK);
             }
@@ -224,7 +229,7 @@ impl Ext4 {
         let new_block = self.append_inode_pblk(parent)?;
 
         // load new block
-        let mut new_ext4block = Block::load(&self.block_device, new_block as usize * BLOCK_SIZE);
+        let mut new_ext4block = Block::load(&self.block_device, new_block as usize * BLOCK_SIZE)?;
 
         // write new entry to the new block
         // must succeed, as we just allocated the block
@@ -232,7 +237,7 @@ impl Ext4 {
 
         // set checksum
         self.dir_set_csum(&mut new_ext4block, parent.inode.generation());
-        new_ext4block.sync_blk_to_disk(&self.block_device);
+        new_ext4block.sync_blk_to_disk(&self.block_device)?;
 
         Ok(EOK)
     }
@@ -298,8 +303,7 @@ impl Ext4 {
                 de.copy_to_slice(&mut block.data, offset);
                 new_entry.copy_to_slice(&mut block.data, offset + sz);
 
-                // Sync to disk
-                block.sync_blk_to_disk(&self.block_device);
+                // The caller persists the entry and its checksum together.
 
                 return Ok(EOK);
             }
@@ -343,7 +347,7 @@ impl Ext4 {
 
         let r = self.dir_find_entry(parent.inode_num, path, &mut result)?;
 
-        let mut ext4block = Block::load(&self.block_device, result.pblock_id * BLOCK_SIZE);
+        let mut ext4block = Block::load(&self.block_device, result.pblock_id * BLOCK_SIZE)?;
 
         // Invalidate entry first
         let de_del: &mut Ext4DirEntry = ext4block.read_offset_as_mut(result.offset);
@@ -379,17 +383,17 @@ impl Ext4 {
         }
 
         self.dir_set_csum(&mut ext4block, parent.inode.generation());
-        ext4block.sync_blk_to_disk(&self.block_device);
+        ext4block.sync_blk_to_disk(&self.block_device)?;
 
         Ok(EOK)
     }
 
-    pub fn dir_has_entry(&self, dir_inode: u32) -> bool {
+    pub fn dir_has_entry(&self, dir_inode: u32) -> Result<bool> {
         // load parent inode
-        let parent = self.get_inode_ref(dir_inode);
+        let parent = self.get_inode_ref(dir_inode)?;
         // Non-directories have no entries
         if !parent.inode.is_dir() {
-            return false;
+            return Ok(false);
         }
 
         // start from the first logical block
@@ -413,7 +417,7 @@ impl Ext4 {
                 fblock = path.pblock;
 
                 // load physical block
-                let ext4block = Block::load(&self.block_device, fblock as usize * BLOCK_SIZE);
+                let ext4block = Block::load(&self.block_device, fblock as usize * BLOCK_SIZE)?;
 
                 // start from the first entry
                 let mut offset = 0;
@@ -427,14 +431,14 @@ impl Ext4 {
                     if de.get_name() == "." || de.get_name() == ".." {
                         continue;
                     }
-                    return true;
+                    return Ok(true);
                 }
             }
             // go to next block
             iblock += 1
         }
 
-        false
+        Ok(false)
     }
 
     pub fn dir_remove(&self, parent: u32, path: &str) -> Result<usize> {
@@ -442,10 +446,10 @@ impl Ext4 {
 
         let r = self.dir_find_entry(parent, path, &mut search_result)?;
 
-        let mut parent_inode_ref = self.get_inode_ref(parent);
-        let mut child_inode_ref = self.get_inode_ref(search_result.dentry.inode);
+        let mut parent_inode_ref = self.get_inode_ref(parent)?;
+        let mut child_inode_ref = self.get_inode_ref(search_result.dentry.inode)?;
 
-        if self.dir_has_entry(child_inode_ref.inode_num) {
+        if self.dir_has_entry(child_inode_ref.inode_num)? {
             return_errno_with_message!(Errno::ENOTSUP, "rm dir with children not supported")
         }
 
@@ -453,7 +457,7 @@ impl Ext4 {
 
         self.unlink(&mut parent_inode_ref, &mut child_inode_ref, path)?;
 
-        self.write_back_inode(&mut parent_inode_ref);
+        self.write_back_inode(&mut parent_inode_ref)?;
 
         // to do
         // ext4_inode_set_del_time

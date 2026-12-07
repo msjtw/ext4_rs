@@ -39,17 +39,17 @@ impl Ext4BlockGroup {
         block_device: &Arc<dyn BlockDevice>,
         super_block: &Ext4Superblock,
         block_group_idx: usize,
-    ) -> Self {
+    ) -> Result<Self> {
         let dsc_cnt = BLOCK_SIZE / super_block.desc_size as usize;
         let dsc_id = block_group_idx / dsc_cnt;
         let first_data_block = super_block.first_data_block;
         let block_id = first_data_block as usize + dsc_id + 1;
         let offset = (block_group_idx % dsc_cnt) * super_block.desc_size as usize;
 
-        let ext4block = Block::load(block_device, block_id * BLOCK_SIZE);
+        let ext4block = Block::load(block_device, block_id * BLOCK_SIZE)?;
         let bg: Ext4BlockGroup = ext4block.read_offset_as(offset);
 
-        bg
+        Ok(bg)
     }
 }
 
@@ -170,7 +170,7 @@ impl Ext4BlockGroup {
         block_device: &Arc<dyn BlockDevice>,
         bgid: usize,
         super_block: &Ext4Superblock,
-    ) {
+    ) -> Result<()> {
         let dsc_cnt = BLOCK_SIZE / super_block.desc_size as usize;
         let dsc_id = bgid / dsc_cnt;
         let first_data_block = super_block.first_data_block;
@@ -180,7 +180,8 @@ impl Ext4BlockGroup {
         let data = unsafe {
             core::slice::from_raw_parts(self as *const _ as *const u8, size_of::<Ext4BlockGroup>())
         };
-        block_device.write_offset(block_id * BLOCK_SIZE + offset, data);
+        block_device.write_offset(block_id * BLOCK_SIZE + offset, data)?;
+        Ok(())
     }
 
     /// Set the checksum of the block group descriptor.
@@ -195,7 +196,7 @@ impl Ext4BlockGroup {
         block_device: &Arc<dyn BlockDevice>,
         bgid: usize,
         super_block: &Ext4Superblock,
-    ) {
+    ) -> Result<()> {
         self.set_block_group_checksum(bgid as u32, super_block);
         self.sync_block_group_to_disk(block_device, bgid, super_block)
     }

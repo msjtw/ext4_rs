@@ -69,33 +69,22 @@ enum ColorCode {
 pub struct Disk {}
 
 impl BlockDevice for Disk {
-    fn read_offset(&self, offset: usize) -> Vec<u8> {
-        // log::info!("read_offset: {:x?}", offset);
-        use std::fs::OpenOptions;
-        use std::io::{Read, Seek};
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("ex4.img")
-            .unwrap();
-        let mut buf = vec![0u8; BLOCK_SIZE as usize];
-        let _r = file.seek(std::io::SeekFrom::Start(offset as u64));
-        let _r = file.read_exact(&mut buf);
-
-        buf
+    fn read_offset(&self, offset: usize) -> Result<Vec<u8>> {
+        use std::{fs::File, os::unix::fs::FileExt};
+        let mut bytes = vec![0; BLOCK_SIZE];
+        File::open("ex4.img")
+            .and_then(|f| f.read_exact_at(&mut bytes, offset as u64))
+            .map_err(|_| Errno::EIO)?;
+        Ok(bytes)
     }
 
-    fn write_offset(&self, offset: usize, data: &[u8]) {
-        use std::fs::OpenOptions;
-        use std::io::{Seek, Write};
-        let mut file = OpenOptions::new()
-            .read(true)
+    fn write_offset(&self, offset: usize, data: &[u8]) -> Result<()> {
+        use std::{fs::OpenOptions, os::unix::fs::FileExt};
+        OpenOptions::new()
             .write(true)
             .open("ex4.img")
-            .unwrap();
-
-        let _r = file.seek(std::io::SeekFrom::Start(offset as u64));
-        let _r = file.write_all(&data);
+            .and_then(|f| f.write_all_at(data, offset as u64))
+            .map_err(|_| Errno::EIO.into())
     }
 }
 
@@ -115,7 +104,9 @@ fn test_raw_block_device_write(block_device: Arc<dyn BlockDevice>, size_mb: usiz
     while written < write_size {
         let write_size = std::cmp::min(BLOCK_SIZE, write_size - written);
         let offset = start_offset + written;
-        block_device.write_offset(offset, &buffer[written..written + write_size]);
+        block_device
+            .write_offset(offset, &buffer[written..written + write_size])
+            .unwrap();
         written += write_size;
     }
 
@@ -131,7 +122,7 @@ fn main() {
     log::set_max_level(LevelFilter::Trace);
     let disk = Arc::new(Disk {});
     let block_device = disk.clone(); // Clone before using
-    let ext4 = Ext4::open(disk);
+    let ext4 = Ext4::open(disk).unwrap();
 
     // file read
     let path = "test_files/0.txt";
@@ -166,7 +157,7 @@ fn main() {
     assert!(r.is_ok(), "dir make error {:?}", r.err());
 
     // dir ls
-    let entries = ext4.dir_get_entries(ROOT_INODE);
+    let entries = ext4.dir_get_entries(ROOT_INODE).unwrap();
     log::info!("dir ls root");
     for entry in entries {
         log::info!("{:?}", entry.get_name());
@@ -188,7 +179,11 @@ fn main() {
         .create(ROOT_INODE, "4G.txt", inode_mode | inode_perm)
         .unwrap();
     log::info!("----write file----");
-    const WRITE_SIZE: usize = if usize::BITS > 32 { (4u64 << 30) as usize } else { 16 << 20 };
+    const WRITE_SIZE: usize = if usize::BITS > 32 {
+        (4u64 << 30) as usize
+    } else {
+        16 << 20
+    };
     let write_buf = vec![0x41 as u8; WRITE_SIZE];
 
     // Record start time

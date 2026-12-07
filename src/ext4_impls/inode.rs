@@ -15,36 +15,36 @@ impl Ext4 {
     }
 
     /// Get inode disk position.
-    pub fn inode_disk_pos(&self, inode_num: u32) -> usize {
+    pub fn inode_disk_pos(&self, inode_num: u32) -> Result<usize> {
         let super_block = self.super_block;
         let inodes_per_group = super_block.inodes_per_group;
         let inode_size = super_block.inode_size as u64;
         let group = (inode_num - 1) / inodes_per_group;
         let index = (inode_num - 1) % inodes_per_group;
         let block_group =
-            Ext4BlockGroup::load_new(&self.block_device, &super_block, group as usize);
+            Ext4BlockGroup::load_new(&self.block_device, &super_block, group as usize)?;
         let inode_table_blk_num = block_group.get_inode_table_blk_num();
 
-        inode_table_blk_num as usize * BLOCK_SIZE + index as usize * inode_size as usize
+        Ok(inode_table_blk_num as usize * BLOCK_SIZE + index as usize * inode_size as usize)
     }
 
     /// Load the inode reference from the disk.
-    pub fn get_inode_ref(&self, inode_num: u32) -> Ext4InodeRef {
-        let offset = self.inode_disk_pos(inode_num);
+    pub fn get_inode_ref(&self, inode_num: u32) -> Result<Ext4InodeRef> {
+        let offset = self.inode_disk_pos(inode_num)?;
 
-        let mut ext4block = Block::load(&self.block_device, offset);
+        let mut ext4block = Block::load(&self.block_device, offset)?;
 
         let inode: &mut Ext4Inode = ext4block.read_as_mut();
 
-        Ext4InodeRef {
+        Ok(Ext4InodeRef {
             inode_num,
             inode: *inode,
-        }
+        })
     }
 
     /// write back inode with checksum
-    pub fn write_back_inode(&self, inode_ref: &mut Ext4InodeRef) {
-        let inode_pos = self.inode_disk_pos(inode_ref.inode_num);
+    pub fn write_back_inode(&self, inode_ref: &mut Ext4InodeRef) -> Result<()> {
+        let inode_pos = self.inode_disk_pos(inode_ref.inode_num)?;
 
         // make sure self.super_block is up-to-date
         inode_ref
@@ -52,16 +52,18 @@ impl Ext4 {
             .set_inode_checksum(&self.super_block, inode_ref.inode_num);
         inode_ref
             .inode
-            .sync_inode_to_disk(&self.block_device, inode_pos);
+            .sync_inode_to_disk(&self.block_device, inode_pos)?;
+        Ok(())
     }
 
     /// write back inode with checksum
-    pub fn write_back_inode_without_csum(&self, inode_ref: &Ext4InodeRef) {
-        let inode_pos = self.inode_disk_pos(inode_ref.inode_num);
+    pub fn write_back_inode_without_csum(&self, inode_ref: &Ext4InodeRef) -> Result<()> {
+        let inode_pos = self.inode_disk_pos(inode_ref.inode_num)?;
 
         inode_ref
             .inode
-            .sync_inode_to_disk(&self.block_device, inode_pos);
+            .sync_inode_to_disk(&self.block_device, inode_pos)?;
+        Ok(())
     }
 
     /// Get physical block id of a logical block.
@@ -91,20 +93,20 @@ impl Ext4 {
 
     /// Allocate a new block
     pub fn allocate_new_block(&self, inode_ref: &mut Ext4InodeRef) -> Result<Ext4Fsblk> {
-        let mut super_block = self.super_block;
+        let mut super_block = self.current_superblock()?;
         let inodes_per_group = super_block.inodes_per_group();
         let bgid = (inode_ref.inode_num - 1) / inodes_per_group;
         let index = (inode_ref.inode_num - 1) % inodes_per_group;
 
         // load block group
         let mut block_group =
-            Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize);
+            Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize)?;
 
         let block_bitmap_block = block_group.get_block_bitmap_block(&super_block);
 
         let mut block_bmap_raw_data = self
             .block_device
-            .read_offset(block_bitmap_block as usize * BLOCK_SIZE);
+            .read_block_checked(block_bitmap_block as usize * BLOCK_SIZE)?;
         let mut data: &mut Vec<u8> = &mut block_bmap_raw_data;
         let mut rel_blk_idx = 0;
 
@@ -113,25 +115,25 @@ impl Ext4 {
 
         block_group.set_block_group_balloc_bitmap_csum(&super_block, data);
         self.block_device
-            .write_offset(block_bitmap_block as usize * BLOCK_SIZE, data);
+            .write_offset(block_bitmap_block as usize * BLOCK_SIZE, data)?;
 
         /* Update superblock free blocks count */
         let mut super_blk_free_blocks = super_block.free_blocks_count();
         super_blk_free_blocks -= 1;
         super_block.set_free_blocks_count(super_blk_free_blocks);
-        super_block.sync_to_disk_with_csum(&self.block_device);
+        super_block.sync_to_disk_with_csum(&self.block_device)?;
 
         /* Update inode blocks (different block size!) count */
         let mut inode_blocks = inode_ref.inode.blocks_count();
         inode_blocks += (BLOCK_SIZE / EXT4_INODE_BLOCK_SIZE) as u64;
         inode_ref.inode.set_blocks_count(inode_blocks);
-        self.write_back_inode(inode_ref);
+        self.write_back_inode(inode_ref)?;
 
         /* Update block group free blocks count */
         let mut fb_cnt = block_group.get_free_blocks_count();
         fb_cnt -= 1;
         block_group.set_free_blocks_count(fb_cnt as u32);
-        block_group.sync_to_disk_with_csum(&self.block_device, bgid as usize, &super_block);
+        block_group.sync_to_disk_with_csum(&self.block_device, bgid as usize, &super_block)?;
 
         Ok(rel_blk_idx as Ext4Fsblk)
     }
@@ -162,7 +164,7 @@ impl Ext4 {
         let mut inode_size = inode_ref.inode.size();
         inode_size += BLOCK_SIZE as u64;
         inode_ref.inode.set_size(inode_size);
-        self.write_back_inode(inode_ref);
+        self.write_back_inode(inode_ref)?;
 
         Ok(new_block)
     }
@@ -197,7 +199,7 @@ impl Ext4 {
         let mut inode_size = inode_ref.inode.size();
         inode_size += BLOCK_SIZE as u64;
         inode_ref.inode.set_size(inode_size);
-        self.write_back_inode(inode_ref);
+        self.write_back_inode(inode_ref)?;
 
         Ok(new_block)
     }
@@ -375,7 +377,6 @@ impl Ext4 {
 
             // Update end position of last extent
 
-
             // Validate extent tree state
             let root_header = inode_ref.inode.root_extent_header();
             log::info!("[Batch Append] Updated extent tree state: magic={:x}, entries={}, max={}, depth={}", 
@@ -385,7 +386,7 @@ impl Ext4 {
                 root_header.depth);
         }
 
-        self.write_back_inode(inode_ref);
+        self.write_back_inode(inode_ref)?;
         Ok(allocated_blocks)
     }
 

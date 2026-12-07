@@ -168,7 +168,7 @@ impl Ext4 {
         while count > 0 {
             // Load block group reference
             let mut block_group =
-                Ext4BlockGroup::load_new(&self.block_device, super_block, bgid as usize);
+                Ext4BlockGroup::load_new(&self.block_device, super_block, bgid as usize)?;
 
             let free_blocks = block_group.get_free_blocks_count();
             if free_blocks == 0 {
@@ -197,7 +197,7 @@ impl Ext4 {
             // Load block with bitmap
             let bmp_blk_adr = block_group.get_block_bitmap_block(super_block);
             let mut bitmap_block =
-                Block::load(&self.block_device, bmp_blk_adr as usize * BLOCK_SIZE);
+                Block::load(&self.block_device, bmp_blk_adr as usize * BLOCK_SIZE)?;
 
             // Check if goal is free
             if ext4_bmap_is_bit_clr(&bitmap_block.data, idx_in_bg) {
@@ -208,7 +208,7 @@ impl Ext4 {
                     ext4_bmap_bit_set(&mut bitmap_block.data, idx_in_bg);
                     block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                     self.block_device
-                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data)?;
                     alloc = self.bg_idx_to_addr(idx_in_bg, bgid);
 
                     /* Update free block counts */
@@ -232,7 +232,7 @@ impl Ext4 {
                     ext4_bmap_bit_set(&mut bitmap_block.data, tmp_idx);
                     block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                     self.block_device
-                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data)?;
                     alloc = self.bg_idx_to_addr(tmp_idx, bgid);
                     self.update_free_block_counts(inode_ref, &mut block_group, bgid as usize)?;
                     return Ok(alloc);
@@ -248,7 +248,7 @@ impl Ext4 {
                     ext4_bmap_bit_set(&mut bitmap_block.data, rel_blk_idx);
                     block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                     self.block_device
-                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data)?;
                     alloc = self.bg_idx_to_addr(rel_blk_idx, bgid);
                     self.update_free_block_counts(inode_ref, &mut block_group, bgid as usize)?;
                     return Ok(alloc);
@@ -294,7 +294,7 @@ impl Ext4 {
         while count > 0 {
             // Load block group reference
             let mut block_group =
-                Ext4BlockGroup::load_new(&self.block_device, super_block, bgid as usize);
+                Ext4BlockGroup::load_new(&self.block_device, super_block, bgid as usize)?;
 
             let free_blocks = block_group.get_free_blocks_count();
             if free_blocks == 0 {
@@ -332,14 +332,14 @@ impl Ext4 {
             // Load block with bitmap
             let bmp_blk_adr = block_group.get_block_bitmap_block(super_block);
             let mut bitmap_block =
-                Block::load(&self.block_device, bmp_blk_adr as usize * BLOCK_SIZE);
+                Block::load(&self.block_device, bmp_blk_adr as usize * BLOCK_SIZE)?;
 
             // Check if goal is free
             if ext4_bmap_is_bit_clr(&bitmap_block.data, idx_in_bg) {
                 ext4_bmap_bit_set(&mut bitmap_block.data, idx_in_bg);
                 block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                 self.block_device
-                    .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                    .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data)?;
                 alloc = self.bg_idx_to_addr(idx_in_bg, bgid);
 
                 /* Update free block counts */
@@ -363,7 +363,7 @@ impl Ext4 {
                     ext4_bmap_bit_set(&mut bitmap_block.data, tmp_idx);
                     block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                     self.block_device
-                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data)?;
                     alloc = self.bg_idx_to_addr(tmp_idx, bgid);
                     self.update_free_block_counts(inode_ref, &mut block_group, bgid as usize)?;
 
@@ -386,7 +386,7 @@ impl Ext4 {
                     ext4_bmap_bit_set(&mut bitmap_block.data, rel_blk_idx);
                     block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                     self.block_device
-                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data)?;
                     alloc = self.bg_idx_to_addr(rel_blk_idx, bgid);
                     self.update_free_block_counts(inode_ref, &mut block_group, bgid as usize)?;
 
@@ -413,37 +413,42 @@ impl Ext4 {
         block_group: &mut Ext4BlockGroup,
         bgid: usize,
     ) -> Result<()> {
-        let mut super_block = self.current_superblock();
+        let mut super_block = self.current_superblock()?;
         let block_size = BLOCK_SIZE as u64;
 
         // Update superblock free blocks count
         let mut super_blk_free_blocks = super_block.free_blocks_count();
         super_blk_free_blocks -= 1;
         super_block.set_free_blocks_count(super_blk_free_blocks);
-        super_block.sync_to_disk_with_csum(&self.block_device);
+        super_block.sync_to_disk_with_csum(&self.block_device)?;
 
         // Update inode blocks (different block size!) count
         let mut inode_blocks = inode_ref.inode.blocks_count();
         inode_blocks += block_size / EXT4_INODE_BLOCK_SIZE as u64;
         inode_ref.inode.set_blocks_count(inode_blocks);
-        self.write_back_inode(inode_ref);
+        self.write_back_inode(inode_ref)?;
 
         // Update block group free blocks count
         let mut fb_cnt = block_group.get_free_blocks_count();
         fb_cnt -= 1;
         block_group.set_free_blocks_count(fb_cnt as u32);
-        block_group.sync_to_disk_with_csum(&self.block_device, bgid, &super_block);
+        block_group.sync_to_disk_with_csum(&self.block_device, bgid, &super_block)?;
 
         Ok(())
     }
 
     #[allow(unused)]
-    pub fn balloc_free_blocks(&self, inode_ref: &mut Ext4InodeRef, start: Ext4Fsblk, count: u32) {
+    pub fn balloc_free_blocks(
+        &self,
+        inode_ref: &mut Ext4InodeRef,
+        start: Ext4Fsblk,
+        count: u32,
+    ) -> Result<()> {
         // log::trace!("balloc_free_blocks start {:x?} count {:x?}", start, count);
         let mut count = count as usize;
         let mut start = start;
 
-        let mut super_block = self.current_superblock();
+        let mut super_block = self.current_superblock()?;
 
         let blocks_per_group = super_block.blocks_per_group();
 
@@ -451,12 +456,12 @@ impl Ext4 {
             let bgid = start / blocks_per_group as u64;
             let idx_in_bg = start % blocks_per_group as u64;
 
-            let mut bg = Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize);
+            let mut bg = Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize)?;
 
             let block_bitmap_block = bg.get_block_bitmap_block(&super_block);
             let mut raw_data = self
                 .block_device
-                .read_offset(block_bitmap_block as usize * BLOCK_SIZE);
+                .read_block_checked(block_bitmap_block as usize * BLOCK_SIZE)?;
             let mut data: &mut Vec<u8> = &mut raw_data;
 
             let free_cnt = count.min(blocks_per_group as usize - idx_in_bg as usize);
@@ -472,30 +477,29 @@ impl Ext4 {
 
             bg.set_block_group_balloc_bitmap_csum(&super_block, data);
             self.block_device
-                .write_offset(block_bitmap_block as usize * BLOCK_SIZE, data);
+                .write_offset(block_bitmap_block as usize * BLOCK_SIZE, data)?;
 
             /* Update superblock free blocks count */
             let mut super_blk_free_blocks = super_block.free_blocks_count();
 
             super_blk_free_blocks += free_cnt as u64;
             super_block.set_free_blocks_count(super_blk_free_blocks);
-            super_block.sync_to_disk_with_csum(&self.block_device);
+            super_block.sync_to_disk_with_csum(&self.block_device)?;
 
             /* Update inode blocks (different block size!) count */
             let mut inode_blocks = inode_ref.inode.blocks_count();
 
             inode_blocks -= (free_cnt * (BLOCK_SIZE / EXT4_INODE_BLOCK_SIZE)) as u64;
             inode_ref.inode.set_blocks_count(inode_blocks);
-            self.write_back_inode(inode_ref);
+            self.write_back_inode(inode_ref)?;
 
             /* Update block group free blocks count */
             let mut fb_cnt = bg.get_free_blocks_count();
             fb_cnt += free_cnt as u64;
             bg.set_free_blocks_count(fb_cnt as u32);
-            bg.sync_to_disk_with_csum(&self.block_device, bgid as usize, &super_block);
-
-
+            bg.sync_to_disk_with_csum(&self.block_device, bgid as usize, &super_block)?;
         }
+        Ok(())
     }
 
     pub fn is_system_reserved_block(&self, block_num: u64, _bgid: u32) -> bool {
@@ -565,7 +569,7 @@ impl Ext4 {
         while remaining > 0 && groups_checked < block_group_count {
             // Load block group reference
             let mut block_group =
-                Ext4BlockGroup::load_new(&self.block_device, super_block, bgid as usize);
+                Ext4BlockGroup::load_new(&self.block_device, super_block, bgid as usize)?;
 
             // Check if this group has free blocks
             let free_blocks = block_group.get_free_blocks_count();
@@ -580,7 +584,7 @@ impl Ext4 {
             let bmp_blk_adr = block_group.get_block_bitmap_block(super_block);
             let mut bitmap_data = self
                 .block_device
-                .read_offset(bmp_blk_adr as usize * BLOCK_SIZE);
+                .read_block_checked(bmp_blk_adr as usize * BLOCK_SIZE)?;
 
             // Compute indexes and limits
             let first_in_bg = self.get_block_of_bgid(bgid);
@@ -695,18 +699,22 @@ impl Ext4 {
                 // Update bitmap on disk
                 block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_data);
                 self.block_device
-                    .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_data);
+                    .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_data)?;
 
                 // Update block group free blocks count
                 let new_free_count = free_blocks - found_blocks as u64;
                 block_group.set_free_blocks_count(new_free_count as u32);
-                block_group.sync_to_disk_with_csum(&self.block_device, bgid as usize, super_block);
+                block_group.sync_to_disk_with_csum(
+                    &self.block_device,
+                    bgid as usize,
+                    super_block,
+                )?;
 
                 // Update superblock free blocks count
-                let mut sb_copy = self.current_superblock();
+                let mut sb_copy = self.current_superblock()?;
                 let sb_free_blocks = sb_copy.free_blocks_count();
                 sb_copy.set_free_blocks_count(sb_free_blocks - found_blocks as u64);
-                sb_copy.sync_to_disk_with_csum(&self.block_device);
+                sb_copy.sync_to_disk_with_csum(&self.block_device)?;
 
                 // Update inode blocks count
                 let blocks_per_fs_block = BLOCK_SIZE as u64 / EXT4_INODE_BLOCK_SIZE as u64;
@@ -752,7 +760,7 @@ impl Ext4 {
 
         // Write back inode to save block count changes
         if allocated_count > 0 {
-            self.write_back_inode(inode_ref);
+            self.write_back_inode(inode_ref)?;
         }
 
         Ok(result)

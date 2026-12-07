@@ -463,11 +463,16 @@ impl Ext4Inode {
         }
     }
 
-    pub fn sync_inode_to_disk(&self, block_device: &Arc<dyn BlockDevice>, inode_pos: usize) {
+    pub fn sync_inode_to_disk(
+        &self,
+        block_device: &Arc<dyn BlockDevice>,
+        inode_pos: usize,
+    ) -> Result<()> {
         let data = unsafe {
             core::slice::from_raw_parts(self as *const _ as *const u8, size_of::<Ext4Inode>())
         };
-        block_device.write_offset(inode_pos, data);
+        block_device.write_offset(inode_pos, data)?;
+        Ok(())
     }
 
     pub fn root_extent_block(&self) -> u64 {
