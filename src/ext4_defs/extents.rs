@@ -281,20 +281,16 @@ impl ExtentNode {
 impl ExtentNode {
     /// Binary search for the extent that contains the given block.
     pub fn binsearch_extent(&mut self, lblock: Ext4Lblk) -> Option<(Ext4Extent, usize)> {
-        // empty node
-        if self.header.entries_count == 0 {
-            match &self.data {
-                NodeData::Root(root_data) => {
-                    let extent = Ext4Extent::load_from_u32(&root_data[3..]);
-                    return Some((extent, 0));
-                }
-                NodeData::Internal(internal_data) => {
-                    let extent = Ext4Extent::load_from_u8(&internal_data[12..]);
-                    return Some((extent, 0));
-                }
-            }
-        }
+        let (extent, pos) = self.extent_candidate(lblock)?;
+        let delta = lblock.checked_sub(extent.first_block)?;
+        (delta < u32::from(extent.get_actual_len())).then_some((extent, pos))
+    }
 
+    /// Insertion also needs the nearest candidate outside an extent.
+    pub(crate) fn extent_candidate(&mut self, lblock: Ext4Lblk) -> Option<(Ext4Extent, usize)> {
+        if self.header.entries_count == 0 {
+            return None;
+        }
         match &mut self.data {
             NodeData::Root(root_data) => {
                 let header = self.header;

@@ -58,13 +58,15 @@ impl Ext4 {
         }
 
         // Handle the case where depth is 0
-        if let Some((extent, pos)) = node.binsearch_extent(lblock) {
+        if let Some((extent, pos)) = node.extent_candidate(lblock) {
             search_path.path.push(ExtentPathNode {
                 header: node.header,
                 index: None,
                 extent: Some(extent),
                 position: pos,
-                pblock: lblock as u64 - extent.get_first_block() as u64 + extent.get_pblock(),
+                pblock: lblock.checked_sub(extent.first_block)
+                    .filter(|&delta| delta < u32::from(extent.get_actual_len()))
+                    .map_or(0, |delta| extent.get_pblock() + u64::from(delta)),
                 pblock_of_node,
             });
             search_path.maxdepth = node.header.depth;

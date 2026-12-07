@@ -81,7 +81,9 @@ impl Ext4 {
             // get physical block id
             let fblock = path.pblock;
 
-            return Ok(fblock);
+            if fblock != 0 {
+                return Ok(fblock);
+            }
         }
 
         return_errno_with_message!(Errno::EIO, "search extent fail");
@@ -144,7 +146,7 @@ impl Ext4 {
     /// `Result<Ext4Fsblk>` - physical block id of the new block
     pub fn append_inode_pblk(&self, inode_ref: &mut Ext4InodeRef) -> Result<Ext4Fsblk> {
         let inode_size = inode_ref.inode.size();
-        let iblock = ((inode_size as usize + BLOCK_SIZE - 1) / BLOCK_SIZE) as u32;
+        let iblock = inode_size.div_ceil(BLOCK_SIZE as u64) as u32;
 
         let mut newex: Ext4Extent = Ext4Extent::default();
 
@@ -179,7 +181,7 @@ impl Ext4 {
         start_bgid: &mut u32,
     ) -> Result<Ext4Fsblk> {
         let inode_size = inode_ref.inode.size();
-        let iblock = ((inode_size as usize + BLOCK_SIZE - 1) / BLOCK_SIZE) as u32;
+        let iblock = inode_size.div_ceil(BLOCK_SIZE as u64) as u32;
 
         let mut newex: Ext4Extent = Ext4Extent::default();
 
@@ -247,7 +249,7 @@ impl Ext4 {
         block_count: usize,
     ) -> Result<Vec<Ext4Fsblk>> {
         let inode_size = inode_ref.inode.size();
-        let iblock = ((inode_size as usize + BLOCK_SIZE - 1) / BLOCK_SIZE) as u32;
+        let iblock = inode_size.div_ceil(BLOCK_SIZE as u64) as u32;
 
         // Use new optimized block allocation function
         let allocated_blocks = self.balloc_alloc_block_batch(inode_ref, start_bgid, block_count)?;
@@ -279,28 +281,6 @@ impl Ext4 {
 
         // Find the starting logical block position
         let mut current_iblk = iblock;
-        let mut last_extent_end = if root_header.entries_count > 0 {
-            // Get the end position of the last extent
-            let last_extent = match self.get_last_extent(inode_ref) {
-                Ok(extent) => extent.first_block + extent.block_count as u32,
-                Err(_) => {
-                    log::warn!(
-                        "[Batch Append] Could not get last extent, starting at block {}",
-                        iblock
-                    );
-                    iblock
-                }
-            };
-            last_extent
-        } else {
-            0
-        };
-
-        // Ensure new extents start after the end of the last extent
-        if current_iblk < last_extent_end {
-            current_iblk = last_extent_end;
-        }
-
         // Group allocated physical blocks into contiguous segments
         let mut contiguous_segments = Vec::new();
         let mut current_segment = Vec::new();
@@ -394,7 +374,7 @@ impl Ext4 {
             }
 
             // Update end position of last extent
-            last_extent_end = current_iblk;
+
 
             // Validate extent tree state
             let root_header = inode_ref.inode.root_extent_header();
@@ -405,58 +385,8 @@ impl Ext4 {
                 root_header.depth);
         }
 
-        // Update inode size, ensuring it doesn't overflow
-        let new_size = match inode_size.checked_add((allocated_blocks.len() * BLOCK_SIZE) as u64) {
-            Some(v) => v,
-            None => return return_errno_with_message!(Errno::EINVAL, "File size overflow"),
-        };
-        inode_ref.inode.set_size(new_size);
         self.write_back_inode(inode_ref);
-
         Ok(allocated_blocks)
-    }
-
-    /// Get the last extent in the extent tree
-    fn get_last_extent(&self, inode_ref: &Ext4InodeRef) -> Result<Ext4Extent> {
-        let root_header = inode_ref.inode.root_extent_header();
-        if root_header.entries_count == 0 {
-            return return_errno_with_message!(Errno::ENOENT, "No extents found");
-        }
-
-        let mut current_header = root_header;
-        let mut current_block = inode_ref.inode.root_extent_block();
-        let mut depth = root_header.depth;
-
-        while depth > 0 {
-            let index_block = Block::load(&self.block_device, current_block as usize * BLOCK_SIZE);
-            let index_header = Ext4ExtentHeader::load_from_u8(&index_block.data[..]);
-            if index_header.entries_count == 0 {
-                return return_errno_with_message!(Errno::ENOENT, "Invalid extent tree");
-            }
-
-            // Get the last index entry
-            let last_idx = Ext4ExtentIndex::load_from_u8(
-                &index_block.data[EXT4_EXTENT_HEADER_SIZE
-                    + (index_header.entries_count - 1) as usize * EXT4_EXTENT_INDEX_SIZE..],
-            );
-            current_block = last_idx.leaf_lo as u64 | ((last_idx.leaf_hi as u64) << 32);
-            current_header = index_header;
-            depth -= 1;
-        }
-
-        // Get the last extent entry
-        let extent_block = Block::load(&self.block_device, current_block as usize * BLOCK_SIZE);
-        let extent_header = Ext4ExtentHeader::load_from_u8(&extent_block.data[..]);
-        if extent_header.entries_count == 0 {
-            return return_errno_with_message!(Errno::ENOENT, "No extent entries found");
-        }
-
-        let last_extent = Ext4Extent::load_from_u8(
-            &extent_block.data[EXT4_EXTENT_HEADER_SIZE
-                + (extent_header.entries_count - 1) as usize * EXT4_EXTENT_SIZE..],
-        );
-
-        Ok(last_extent)
     }
 
     /// Validate an extent

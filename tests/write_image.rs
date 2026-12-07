@@ -54,6 +54,18 @@ fn create_overwrite_and_reopen() {
     assert_eq!(fs.write_at(inode, 0, &expected).unwrap(), expected.len());
     assert_eq!(fs.write_at(inode, 7, b"xyz").unwrap(), 3);
     expected[7..10].copy_from_slice(b"xyz");
+    fs.truncate_inode(&mut fs.get_inode_ref(inode), 13).unwrap();
+    expected.truncate(13);
+    expected.resize(2 * BLOCK_SIZE + 9, 0);
+    assert_eq!(fs.write_at(inode, expected.len(), b"end").unwrap(), 3);
+    expected.extend_from_slice(b"end");
+    assert!(fs.write_at(inode, usize::MAX, b"!").is_err());
+    let filler = fs.create(2, "filler", 0o100600).unwrap().inode_num;
+    let payload = vec![0x5a; 32 << 20];
+    let copied = fs.write_at(filler, 0, &payload).unwrap();
+    assert!(copied > 0 && copied < payload.len());
+    assert_eq!(fs.get_inode_ref(filler).inode.size(), copied as u64);
+    assert_eq!(fs.write_at(filler, copied, b"!").unwrap_err().error(), ext4_rs::Errno::ENOSPC);
     drop(fs);
     device.0.sync_all().unwrap();
     let fs = Ext4::open(device);

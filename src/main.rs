@@ -188,7 +188,7 @@ fn main() {
         .create(ROOT_INODE, "4G.txt", inode_mode | inode_perm)
         .unwrap();
     log::info!("----write file----");
-    const WRITE_SIZE: usize = (1024 * 1024 * 1024 * 4);
+    const WRITE_SIZE: usize = if usize::BITS > 32 { (4u64 << 30) as usize } else { 16 << 20 };
     let write_buf = vec![0x41 as u8; WRITE_SIZE];
 
     // Record start time

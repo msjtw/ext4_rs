@@ -285,279 +285,62 @@ impl Ext4 {
     /// Returns:
     /// `Result<usize>` - number of bytes written
     pub fn write_at(&self, inode: u32, offset: usize, write_buf: &[u8]) -> Result<usize> {
-        // write buf is empty, return 0
-        let mut write_buf_len = write_buf.len();
-        if write_buf_len == 0 {
-            log::info!("[Write] Empty write buffer, returning 0");
+        if write_buf.is_empty() {
             return Ok(0);
         }
-
-        let end = match (offset as u64).checked_add(write_buf_len as u64) {
-            Some(end) if end <= EXT4_MAX_FILE_SIZE && end <= usize::MAX as u64 => end as usize,
-            _ => return return_errno_with_message!(Errno::EFBIG, "File size too large"),
-        };
-
-        // get the inode reference
-        let mut inode_ref = self.get_inode_ref(inode);
-
-        // Get the file size
-        let file_size = inode_ref.inode.size();
-        log::trace!(
-            "[Write] Starting write - inode: {}, offset: {}, size: {}, current file size: {}",
-            inode,
-            offset,
-            write_buf_len,
-            file_size
-        );
-
-        // Calculate the start and end block index
-        let iblock_start = offset / BLOCK_SIZE;
-        let iblock_last = end.div_ceil(BLOCK_SIZE);
-        let total_blocks_needed = iblock_last - iblock_start;
-
-        // start block index
-        let mut iblk_idx = iblock_start;
-        let ifile_blocks = (file_size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
-
-        // Calculate the unaligned size
-        let unaligned = offset % BLOCK_SIZE;
-        if unaligned > 0 {
-            log::trace!("[Alignment] Unaligned start: {} bytes", unaligned);
-        }
-
-        // Buffer to keep track of written bytes
-        let mut written = 0;
-        let mut total_blocks = 0;
-        let mut new_blocks = 0;
-
-        // Start bgid for block allocation
-        let mut start_bgid = 0;
-
-        // Pre-allocate blocks if needed
-        let blocks_to_allocate = if iblk_idx >= ifile_blocks as usize {
-            total_blocks_needed
-        } else {
-            total_blocks_needed.saturating_sub(ifile_blocks as usize - iblk_idx)
-        };
-
-        if blocks_to_allocate > 0 {
-            log::trace!("[Pre-allocation] Allocating {} blocks", blocks_to_allocate);
-
-            // 使用append_inode_pblk_batch进行批量块分配
-            let allocated_blocks =
-                self.append_inode_pblk_batch(&mut inode_ref, &mut start_bgid, blocks_to_allocate)?;
-
-            // If we couldn't allocate all blocks, adjust the write size
-            if allocated_blocks.len() < blocks_to_allocate {
-                log::trace!(
-                    "[Write] Could only allocate {} out of {} blocks",
-                    allocated_blocks.len(),
-                    blocks_to_allocate
-                );
-
-                // Calculate new write size based on allocated blocks
-                let max_write_size = allocated_blocks.len() * BLOCK_SIZE;
-                let adjusted_write_size = if unaligned > 0 {
-                    // For unaligned writes, we need to account for the unaligned portion
-                    if allocated_blocks.len() > 0 {
-                        let first_block_available = BLOCK_SIZE - unaligned;
-                        let remaining_blocks_available = (allocated_blocks.len() - 1) * BLOCK_SIZE;
-                        first_block_available + remaining_blocks_available
-                    } else {
-                        0
-                    }
-                } else {
-                    max_write_size
-                };
-
-                if adjusted_write_size == 0 {
-                    log::error!("[Write] No space available for write after block allocation");
-                    return return_errno_with_message!(
-                        Errno::ENOSPC,
-                        "No blocks available for write"
-                    );
-                }
-
-                // Update write size
-                write_buf_len = min(write_buf_len, adjusted_write_size);
-                log::trace!(
-                    "[Write] Adjusted write size from {} to {} bytes",
-                    write_buf.len(),
-                    write_buf_len
-                );
+        let end = (offset as u64).checked_add(write_buf.len() as u64)
+            .filter(|&end| end <= EXT4_MAX_FILE_SIZE && end <= usize::MAX as u64)
+            .ok_or(Errno::EFBIG)?;
+        let mut node = self.get_inode_ref(inode);
+        let old_size = node.inode.size();
+        let block_size = BLOCK_SIZE as u64;
+        let old_blocks = old_size.div_ceil(block_size);
+        let needed = end.div_ceil(block_size).saturating_sub(old_blocks);
+        let mut mapped = old_blocks;
+        if needed != 0 {
+            let available = self.current_superblock().free_blocks_count().min(needed);
+            if (old_blocks + available) * block_size <= offset as u64 {
+                return Err(Errno::ENOSPC.into());
             }
-
-            new_blocks += allocated_blocks.len();
+            let blocks = self.append_inode_pblk_batch(&mut node, &mut 0, available as usize)?;
+            mapped += blocks.len() as u64;
         }
-
-        // Verify we have enough blocks for the write
-        let required_blocks = (write_buf_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        let available_blocks = if iblk_idx >= ifile_blocks as usize {
-            new_blocks
-        } else {
-            (ifile_blocks as usize - iblk_idx) + new_blocks
-        };
-
-        if available_blocks < required_blocks {
-            log::error!(
-                "[Write] Not enough blocks available: required {}, available {}",
-                required_blocks,
-                available_blocks
-            );
-            return return_errno_with_message!(
-                Errno::ENOSPC,
-                "Not enough blocks available for write"
-            );
+        let end = end.min(mapped * block_size);
+        if end <= offset as u64 {
+            if mapped > old_blocks {
+                self.extent_remove_space(&mut node, old_blocks as u32, EXT_MAX_BLOCKS)?;
+                self.write_back_inode(&mut node);
+            }
+            return Err(Errno::ENOSPC.into());
         }
-
-        // Unaligned write
-        if unaligned > 0 && written < write_buf_len {
-            let len = min(write_buf_len, BLOCK_SIZE - unaligned);
-            log::trace!("[Unaligned Write] Writing {} bytes", len);
-
-            // Get the physical block id
-            let pblock_idx = match self.get_pblock_idx(&inode_ref, iblk_idx as u32) {
-                Ok(idx) => idx,
-                Err(e) => {
-                    log::error!(
-                        "[Write] Failed to get physical block for logical block {}: {:?}",
-                        iblk_idx,
-                        e
-                    );
-                    return Err(e);
-                }
+        let mut pos = old_size.min(offset as u64);
+        while pos < end {
+            let logical = pos / block_size;
+            let physical = self.get_pblock_idx(&node, logical as u32)?;
+            let disk_offset = physical.checked_mul(block_size)
+                .and_then(|n| usize::try_from(n).ok()).ok_or(Errno::EFBIG)?;
+            let start = (pos % block_size) as usize;
+            let limit = end.min((logical + 1) * block_size);
+            let count = (limit - pos) as usize;
+            let mut data = if logical >= old_blocks || count == BLOCK_SIZE {
+                vec![0; BLOCK_SIZE]
+            } else {
+                self.block_device.read_offset(disk_offset)
             };
-            total_blocks += 1;
-
-            let mut block = Block::load(&self.block_device, pblock_idx as usize * BLOCK_SIZE);
-
-            // Read existing data if needed
-            if unaligned > 0 || len < BLOCK_SIZE {
-                let existing_data = self
-                    .block_device
-                    .read_offset(pblock_idx as usize * BLOCK_SIZE);
-                block.data.copy_from_slice(&existing_data);
+            let gap = (offset as u64).saturating_sub(pos).min(count as u64) as usize;
+            data[start..start + gap].fill(0);
+            if count > gap {
+                let src = (pos + gap as u64 - offset as u64) as usize;
+                data[start + gap..start + count].copy_from_slice(&write_buf[src..src + count - gap]);
             }
-
-            block.write_offset(unaligned, &write_buf[..len], len);
-
-            // Verify write
-            block.sync_blk_to_disk(&self.block_device);
-            let verify_block = Block::load(&self.block_device, pblock_idx as usize * BLOCK_SIZE);
-            if verify_block.data[unaligned..unaligned + len] != write_buf[..len] {
-                log::error!(
-                    "[Write] Verification failed for unaligned write at block {}",
-                    pblock_idx
-                );
-                return return_errno_with_message!(Errno::EIO, "Write verification failed");
-            }
-            drop(block);
-            drop(verify_block);
-
-            written += len;
-            iblk_idx += 1;
+            self.block_device.write_offset(disk_offset, &data);
+            pos = limit;
         }
-
-        // Aligned write
-        let mut aligned_blocks = 0;
-        log::info!(
-            "[Aligned Write] Starting aligned writes for {} blocks",
-            (write_buf_len - written + BLOCK_SIZE - 1) / BLOCK_SIZE
-        );
-
-        while written < write_buf_len {
-            aligned_blocks += 1;
-
-            // Get the physical block id
-            let pblock_idx = match self.get_pblock_idx(&inode_ref, iblk_idx as u32) {
-                Ok(idx) => idx,
-                Err(e) => {
-                    log::error!(
-                        "[Write] Failed to get physical block for logical block {}: {:?}",
-                        iblk_idx,
-                        e
-                    );
-                    return Err(e);
-                }
-            };
-            total_blocks += 1;
-
-            let block_offset = pblock_idx as usize * BLOCK_SIZE;
-            let mut block = Block::load(&self.block_device, block_offset);
-            let write_size = min(BLOCK_SIZE, write_buf_len - written);
-
-            // For partial block writes, read existing data first
-            if write_size < BLOCK_SIZE {
-                let existing_data = self.block_device.read_offset(block_offset);
-                block.data.copy_from_slice(&existing_data);
-            }
-
-            block.write_offset(0, &write_buf[written..written + write_size], write_size);
-
-            // Verify write
-            block.sync_blk_to_disk(&self.block_device);
-            let verify_block = Block::load(&self.block_device, block_offset);
-            if verify_block.data[..write_size] != write_buf[written..written + write_size] {
-                log::error!(
-                    "[Write] Verification failed for aligned write at block {}",
-                    pblock_idx
-                );
-                return return_errno_with_message!(Errno::EIO, "Write verification failed");
-            }
-            drop(block);
-            drop(verify_block);
-
-            written += write_size;
-            iblk_idx += 1;
-
-            if aligned_blocks % 1000 == 0 {
-                log::trace!(
-                    "[Progress] Written {} blocks, {} bytes",
-                    aligned_blocks,
-                    written
-                );
-            }
+        if end > old_size {
+            node.inode.set_size(end);
+            self.write_back_inode(&mut node);
         }
-
-        // Update file size if necessary
-        let new_size = offset + written;
-        if new_size as u64 > file_size {
-            log::trace!(
-                "[Write] Updating file size from {} to {}",
-                file_size,
-                new_size
-            );
-
-            inode_ref.inode.set_size(new_size as u64);
-            self.write_back_inode(&mut inode_ref);
-
-            // Verify file size update
-            let verify_inode = self.get_inode_ref(inode);
-            if verify_inode.inode.size() != new_size as u64 {
-                log::error!(
-                    "[Write] File size update verification failed: expected {}, got {}",
-                    new_size,
-                    verify_inode.inode.size()
-                );
-                return return_errno_with_message!(
-                    Errno::EIO,
-                    "File size update verification failed"
-                );
-            }
-        }
-
-        log::info!("=== Write Performance Summary ===");
-        log::info!(
-            "[Blocks] Total blocks: {}, New blocks: {}, Aligned blocks: {}",
-            total_blocks,
-            new_blocks,
-            aligned_blocks
-        );
-        log::info!("[Bytes] Total written: {}", written);
-        log::info!("[File] Final size: {}", inode_ref.inode.size());
-        log::info!("=== End of Write Analysis ===");
-
-        Ok(written)
+        Ok((end - offset as u64) as usize)
     }
 
     /// File remove
