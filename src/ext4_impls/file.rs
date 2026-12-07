@@ -292,6 +292,11 @@ impl Ext4 {
             return Ok(0);
         }
 
+        let end = match (offset as u64).checked_add(write_buf_len as u64) {
+            Some(end) if end <= EXT4_MAX_FILE_SIZE && end <= usize::MAX as u64 => end as usize,
+            _ => return return_errno_with_message!(Errno::EFBIG, "File size too large"),
+        };
+
         // get the inode reference
         let mut inode_ref = self.get_inode_ref(inode);
 
@@ -307,7 +312,7 @@ impl Ext4 {
 
         // Calculate the start and end block index
         let iblock_start = offset / BLOCK_SIZE;
-        let iblock_last = (offset + write_buf_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        let iblock_last = end.div_ceil(BLOCK_SIZE);
         let total_blocks_needed = iblock_last - iblock_start;
 
         // start block index
@@ -332,7 +337,7 @@ impl Ext4 {
         let blocks_to_allocate = if iblk_idx >= ifile_blocks as usize {
             total_blocks_needed
         } else {
-            max(0, total_blocks_needed - (ifile_blocks as usize - iblk_idx))
+            total_blocks_needed.saturating_sub(ifile_blocks as usize - iblk_idx)
         };
 
         if blocks_to_allocate > 0 {
@@ -516,21 +521,12 @@ impl Ext4 {
 
         // Update file size if necessary
         let new_size = offset + written;
-        if new_size > file_size as usize {
+        if new_size as u64 > file_size {
             log::trace!(
                 "[Write] Updating file size from {} to {}",
                 file_size,
                 new_size
             );
-
-            // Verify the new size is valid
-            if new_size > EXT4_MAX_FILE_SIZE as usize {
-                log::error!(
-                    "[Write] New file size {} exceeds maximum allowed size",
-                    new_size
-                );
-                return return_errno_with_message!(Errno::EFBIG, "File size too large");
-            }
 
             inode_ref.inode.set_size(new_size as u64);
             self.write_back_inode(&mut inode_ref);
