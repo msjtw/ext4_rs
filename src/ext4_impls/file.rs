@@ -66,14 +66,38 @@ impl Ext4 {
     ///
     /// Returns:
     pub fn create(&self, parent: u32, name: &str, inode_mode: u16) -> Result<Ext4InodeRef> {
+        self.create_entry(parent, name, inode_mode, None)
+    }
+
+    /// Create a file with exactly the supplied mode and initialize its times
+    /// before making the inode reachable through the directory entry.
+    pub fn create_with_time(
+        &self,
+        parent: u32,
+        name: &str,
+        mode: u16,
+        now: u32,
+    ) -> Result<Ext4InodeRef> {
+        self.create_entry(parent, name, mode, Some(now))
+    }
+
+    fn create_entry(
+        &self,
+        parent: u32,
+        name: &str,
+        mode: u16,
+        now: Option<u32>,
+    ) -> Result<Ext4InodeRef> {
         let mut parent_inode_ref = self.get_inode_ref(parent)?;
-
-        // let mut child_inode_ref = self.create_inode(inode_mode)?;
-        let init_child_ref = self.create_inode(inode_mode)?;
-
-        self.write_back_inode_without_csum(&init_child_ref)?;
-        // load new
-        let mut child_inode_ref = self.get_inode_ref(init_child_ref.inode_num)?;
+        let mut child_inode_ref = self.create_inode(mode)?;
+        if let Some(now) = now {
+            child_inode_ref.inode.set_mode(mode);
+            child_inode_ref.inode.set_atime(now);
+            child_inode_ref.inode.set_mtime(now);
+            child_inode_ref.inode.set_ctime(now);
+            child_inode_ref.inode.set_i_crtime(now);
+        }
+        self.write_back_inode_without_csum(&child_inode_ref)?;
 
         self.link(&mut parent_inode_ref, &mut child_inode_ref, name)?;
 
@@ -285,15 +309,54 @@ impl Ext4 {
     /// Returns:
     /// `Result<usize>` - number of bytes written
     pub fn write_at(&self, inode: u32, offset: usize, write_buf: &[u8]) -> Result<usize> {
+        self.write_regular(inode, Some(offset), write_buf, None)
+            .map(|(count, _)| count)
+    }
+
+    /// Write at an explicit position or append at EOF (`None`). Return the
+    /// resulting position with the count. The caller serializes mutations.
+    pub fn write_at_with_time(
+        &self,
+        inode: u32,
+        offset: Option<usize>,
+        write_buf: &[u8],
+        now: u32,
+    ) -> Result<(usize, usize)> {
+        self.write_regular(inode, offset, write_buf, Some(now))
+    }
+
+    fn write_regular(
+        &self,
+        inode: u32,
+        offset: Option<usize>,
+        write_buf: &[u8],
+        now: Option<u32>,
+    ) -> Result<(usize, usize)> {
         if write_buf.is_empty() {
-            return Ok(0);
+            let position = match offset {
+                Some(offset) => offset,
+                None => usize::try_from(self.get_inode_ref(inode)?.inode.size())
+                    .map_err(|_| Errno::EFBIG)?,
+            };
+            return Ok((0, position));
         }
-        let end = (offset as u64)
-            .checked_add(write_buf.len() as u64)
-            .filter(|&end| end <= EXT4_MAX_FILE_SIZE && end <= usize::MAX as u64)
-            .ok_or(Errno::EFBIG)?;
+        let checked_end = |offset: usize| {
+            (offset as u64)
+                .checked_add(write_buf.len() as u64)
+                .filter(|&end| end <= EXT4_MAX_FILE_SIZE && end <= usize::MAX as u64)
+                .ok_or(Errno::EFBIG)
+        };
+        let explicit_end = offset.map(checked_end).transpose()?;
         let mut node = self.get_inode_ref(inode)?;
         let old_size = node.inode.size();
+        let offset = match offset {
+            Some(offset) => offset,
+            None => usize::try_from(old_size).map_err(|_| Errno::EFBIG)?,
+        };
+        let end = match explicit_end {
+            Some(end) => end,
+            None => checked_end(offset)?,
+        };
         let block_size = BLOCK_SIZE as u64;
         let old_blocks = old_size.div_ceil(block_size);
         let needed = end.div_ceil(block_size).saturating_sub(old_blocks);
@@ -342,9 +405,15 @@ impl Ext4 {
         }
         if end > old_size {
             node.inode.set_size(end);
+        }
+        if let Some(now) = now {
+            node.inode.set_mtime(now);
+            node.inode.set_ctime(now);
+        }
+        if end > old_size || now.is_some() {
             self.write_back_inode(&mut node)?;
         }
-        Ok((end - offset as u64) as usize)
+        Ok((end as usize - offset, end as usize))
     }
 
     /// File remove
@@ -389,6 +458,24 @@ impl Ext4 {
     /// Returns:
     /// `Result<usize>` - status of the operation
     pub fn truncate_inode(&self, inode_ref: &mut Ext4InodeRef, new_size: u64) -> Result<usize> {
+        self.truncate(inode_ref, new_size, None)
+    }
+
+    pub fn truncate_inode_with_time(
+        &self,
+        inode_ref: &mut Ext4InodeRef,
+        new_size: u64,
+        now: u32,
+    ) -> Result<usize> {
+        self.truncate(inode_ref, new_size, Some(now))
+    }
+
+    fn truncate(
+        &self,
+        inode_ref: &mut Ext4InodeRef,
+        new_size: u64,
+        now: Option<u32>,
+    ) -> Result<usize> {
         let old_size = inode_ref.inode.size();
 
         // grow-via-truncate is unsupported, callers should use write_at instead
@@ -397,7 +484,7 @@ impl Ext4 {
         }
 
         // no-op
-        if old_size == new_size {
+        if old_size == new_size && now.is_none() {
             return Ok(EOK);
         }
 
@@ -411,6 +498,10 @@ impl Ext4 {
         }
 
         inode_ref.inode.set_size(new_size);
+        if let Some(now) = now {
+            inode_ref.inode.set_mtime(now);
+            inode_ref.inode.set_ctime(now);
+        }
         self.write_back_inode(inode_ref)?;
 
         Ok(EOK)
